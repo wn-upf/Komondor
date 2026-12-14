@@ -227,6 +227,7 @@ void Node :: WriteReceivedConfiguration(Logger node_logger, std::string header_s
 	fprintf(node_logger.file, "%s - selected_pd = %f (%f dBm)\n", header_str.c_str(), new_configuration.selected_pd, ConvertPower(PW_TO_DBM,new_configuration.selected_pd));
 	fprintf(node_logger.file, "%s - current_tx_power = %f (%f dBm)\n", header_str.c_str(), new_configuration.selected_tx_power, ConvertPower(PW_TO_DBM,new_configuration.selected_tx_power));
 	fprintf(node_logger.file, "%s - selected_max_bandwidth = %d\n", header_str.c_str(), new_configuration.selected_max_bandwidth);
+	fprintf(node_logger.file, "%s - selected_cw_max = %d\n", header_str.c_str(), new_configuration.selected_cw_max);
 }
 
 /**

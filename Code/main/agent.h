@@ -127,6 +127,7 @@ component Agent : public TypeII{
 		double *list_of_pd_values;			///> List of PD values
 		double *list_of_tx_power_values;	///> List of TX power values
 		int *list_of_max_bandwidth;			///> List of DCB policies
+		int *list_of_cw_values;				///> List of CW max values [slots] (CW min is kept at 0)
 
 		Action *actions;					///> List of actions
 		int *list_of_available_actions;		///> List of the actions that are available
@@ -135,6 +136,7 @@ component Agent : public TypeII{
 		int num_arms_sensitivity;		///> Number of PD levels available
 		int num_arms_tx_power;			///> Number of TX power levels available
 		int num_arms_max_bandwidth;			///> Number of DCB policies available
+		int num_arms_cw;				///> Number of CW max values available
 
 		// Other input parameters
 		int type_of_reward;					///> Type of reward
@@ -641,6 +643,7 @@ void Agent :: InitializeAgent() {
 	list_of_pd_values = new double[num_arms_sensitivity];
 	list_of_tx_power_values = new double[num_arms_tx_power];
 	list_of_max_bandwidth = new int[num_arms_max_bandwidth];
+	list_of_cw_values = new int[num_arms_cw];
 
 	actions = new Action[num_arms];
 	list_of_available_actions = new int[num_arms];
@@ -671,6 +674,7 @@ void Agent :: InitializePreProcessor() {
 	pre_processor.num_arms_sensitivity   = num_arms_sensitivity;
 	pre_processor.num_arms_tx_power      = num_arms_tx_power;
 	pre_processor.num_arms_max_bandwidth = num_arms_max_bandwidth;
+	pre_processor.num_arms_cw            = num_arms_cw;
 
 	pre_processor.InitializeVariables();
 
@@ -678,6 +682,7 @@ void Agent :: InitializePreProcessor() {
 	pre_processor.list_of_pd_values = list_of_pd_values;
 	pre_processor.list_of_tx_power_values = list_of_tx_power_values;
 	pre_processor.list_of_max_bandwidth = list_of_max_bandwidth;
+	pre_processor.list_of_cw_values = list_of_cw_values;
 
     // Initialize the actions array
     actions = pre_processor.InitializeActions();
@@ -740,6 +745,11 @@ void Agent :: PrintAgentInfo(){
 		printf("%d  ", list_of_max_bandwidth[i]);
 	}
 	printf("\n");
+	printf("%s list_of_cw_values: ", LOG_LVL4);
+	for (int i = 0; i < num_arms_cw; ++i) {
+		printf("%d  ", list_of_cw_values[i]);
+	}
+	printf("\n");
 	printf("%s learning_mechanism: %d\n", LOG_LVL4, learning_mechanism);
 	printf("%s action_selection_strategy: %d\n", LOG_LVL4, action_selection_strategy);
 	printf("%s save_agent_logs: %d\n", LOG_LVL4, save_agent_logs);
@@ -771,13 +781,18 @@ void Agent :: WriteAgentInfo(Logger logger, std::string header_str){
 	}
 	fprintf(logger.file, "\n");
 	fprintf(logger.file, "%s - list_of_tx_power_values: ", header_str.c_str());
-	for (int i = 0; i < num_arms_channel; ++i) {
+	for (int i = 0; i < num_arms_tx_power; ++i) {
 		fprintf(logger.file, "%f pW (%f dBm)  ", list_of_tx_power_values[i], ConvertPower(PW_TO_DBM, list_of_tx_power_values[i]));
 	}
 	fprintf(logger.file, "\n");
 	fprintf(logger.file, "%s - list_of_max_bandwidth: ", header_str.c_str());
-	for (int i = 0; i < num_arms_channel; ++i) {
+	for (int i = 0; i < num_arms_max_bandwidth; ++i) {
 		fprintf(logger.file, "%d  ", list_of_max_bandwidth[i]);
+	}
+	fprintf(logger.file, "\n");
+	fprintf(logger.file, "%s - list_of_cw_values: ", header_str.c_str());
+	for (int i = 0; i < num_arms_cw; ++i) {
+		fprintf(logger.file, "%d  ", list_of_cw_values[i]);
 	}
 	fprintf(logger.file, "\n");
 	fprintf(logger.file, "%s - learning_mechanism = %d\n", header_str.c_str(), learning_mechanism);

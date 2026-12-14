@@ -36,6 +36,7 @@ void Node :: GenerateConfiguration(){
 	configuration.selected_pd = current_pd;
 	configuration.selected_tx_power = current_tx_power;
 	configuration.selected_max_bandwidth = node_params.current_max_bandwidth;
+	configuration.selected_cw_max = node_params.cw_max_default;
 	// 11ax SR
 	configuration.spatial_reuse_enabled = sr_state.spatial_reuse_enabled;
 	configuration.non_srg_obss_pd = node_params.non_srg_obss_pd;
@@ -117,6 +118,21 @@ void Node :: ApplyNewConfiguration(Configuration &new_configuration) {
 	if(current_tx_power != new_configuration.selected_tx_power) sr_state.flag_change_in_tx_power = TRUE;
 	current_tx_power = new_configuration.selected_tx_power;
 	node_params.current_max_bandwidth = new_configuration.selected_max_bandwidth;
+
+	// Contention Window: the agent tunes the default CW max, while the CW min is kept at 0.
+	// The backoff is drawn from ca_state.current_cw_min/max, which are only refreshed by
+	// HandleContentionWindow (never, if cw_adaptation is off), so reset them here for the new
+	// CW to take effect in the next backoff (computed right after this, in RestartNode).
+	// EDCA keeps its per-AC CW (GetAcCwMin/Max), so only the node defaults are updated there.
+	if (node_params.cw_max_default != new_configuration.selected_cw_max || node_params.cw_min_default != 0) {
+		node_params.cw_min_default = 0;
+		node_params.cw_max_default = new_configuration.selected_cw_max;
+		if (node_params.backoff_type != BACKOFF_EDCA) {
+			ca_state.cw_stage_current = 0;
+			ca_state.current_cw_min = node_params.cw_min_default;
+			ca_state.current_cw_max = node_params.cw_max_default;
+		}
+	}
 
 	// node_params.current_max_bandwidth determines the min and max allowed channels given a primary
 	GetMinAndMaxAllowedChannels(node_params.min_channel_allowed, node_params.max_channel_allowed,

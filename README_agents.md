@@ -65,7 +65,8 @@ The agents' operation is ruled by the agents input file. The current parameters 
 1) BSS code: a code that must match with BSS codes provided in node input files. "NULL" indicates that the agent acts as a central controller.
 2) Centralized flag: flag that agents use to indicate their support to the centralized system.
 3) Time between requests: an agent is supposed to request data to the AP every inputted period. For the central controller, the time between requests is meant for requests to agents.
-4) Allowed actions as lists: for each type of modifiable parameter, the user must introduce a list of possible values separated by a comma (e.g., CCA = {-70, -75, -80, -82}). Currently, there is support for lists of channel, CCA, transmission power, and DCB policy.
+4) Allowed actions as lists: for each type of modifiable parameter, the user must introduce a list of possible values separated by a comma (e.g., CCA = {-70, -75, -80, -82}). Currently, there is support for lists of channel, CCA, transmission power, max bandwidth, and CW max (in that column order). The joint action space is the Cartesian product of all the lists.
+   * CW max: list of positive contention window values in slots (e.g., `8,16,32,64`). When an agent applies a configuration, the AP's default CW becomes `[0, CW max]` (CW min is kept at 0), and the CW stage is reset. Under `BACKOFF_EDCA`, the per-AC CW tables still govern the backoff, so CW actions have no effect there. To keep the CW fixed, give a single value (typically the `cw_max` of the nodes file).
 5) Reward: type of reward to be used by the learning mechanism (e.g., REWARD_TYPE_PACKETS_SUCCESSFUL = 1, REWARD_TYPE_AVERAGE_THROUGHPUT = 2)
 6) Learning mechanism: learning framework used by the agent/CC. Supported values:
    * `MONITORING_ONLY = 0` — collect data only, no action updates

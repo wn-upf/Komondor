@@ -613,7 +613,7 @@
 #define ORIGIN_AP		1		///> To determine the source of a received command/configuration (AP)
 #define ORIGIN_CC		2		///> To determine the source of a received command/configuration (AP)
 
-#define NUM_FEATURES_ACTIONS			4	///> Number of features considered (e.g., primary, PD, P_tx, Max bandwidth)
+#define NUM_FEATURES_ACTIONS			5	///> Number of features considered (primary, PD, P_tx, Max bandwidth, CW max)
 
 // Types of rewards
 #define REWARD_TYPE_PACKETS_SUCCESSFUL	1	///> Packets sent
@@ -782,10 +782,11 @@
 #define IX_AGENT_PD_VALUES				5
 #define IX_AGENT_TX_POWER_VALUES		6
 #define IX_AGENT_MAX_BANDWIDTH			7
-#define IX_AGENT_TYPE_OF_REWARD			8
-#define IX_AGENT_LEARNING_MECHANISM		9
-#define IX_AGENT_SELECTED_STRATEGY 		10
-#define IX_AGENT_SOCKET_PATH			11	///> Unix socket path for LEARNING_MECHANISM_EXTERNAL (optional; default /tmp/komondor_ml.sock)
+#define IX_AGENT_CW_VALUES				8	///> List of CW max values [slots] (CW min is kept at 0 when set by an agent)
+#define IX_AGENT_TYPE_OF_REWARD			9
+#define IX_AGENT_LEARNING_MECHANISM		10
+#define IX_AGENT_SELECTED_STRATEGY 		11
+#define IX_AGENT_SOCKET_PATH			12	///> Unix socket path for LEARNING_MECHANISM_EXTERNAL (optional; default /tmp/komondor_ml.sock)
 
 /* *********************
  * * LOG TYPE ENCODING *

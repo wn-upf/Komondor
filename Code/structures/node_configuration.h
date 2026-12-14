@@ -65,6 +65,7 @@ struct Configuration
 	double 	selected_pd;				///> Selected pd ("sensitivity" threshold) [pW]
 	double 	selected_tx_power;			///> Selected Tx Power [pW]
 	int 	selected_max_bandwidth;		///> Selected Max bandwidth [no. of channels]
+	int 	selected_cw_max;			///> Selected default CW max [slots] (CW min is kept at 0 when set by an agent)
 
 	//  - Spatial Reuse
 	int spatial_reuse_enabled;	///> Indicates whether the SR operation is enabled or not
@@ -90,6 +91,7 @@ struct Configuration
 		printf("%s pd_default = %f pW (%f dBm)\n", LOG_LVL4, selected_pd, ConvertPower(PW_TO_DBM, selected_pd));
 		printf("%s tx_power_default = %f pW (%f dBm)\n", LOG_LVL4, selected_tx_power, ConvertPower(PW_TO_DBM, selected_tx_power));
 		printf("%s selected_max_bandwidth = %d\n", LOG_LVL4, selected_max_bandwidth);
+		printf("%s selected_cw_max = %d\n", LOG_LVL4, selected_cw_max);
 		printf("\n");
 	}
 
@@ -108,6 +110,8 @@ struct Configuration
 			sim_time, LOG_F00, LOG_LVL4, selected_tx_power, ConvertPower(PW_TO_DBM, selected_tx_power));
 		fprintf(logger.file, "%.15f;CC;%s;%s selected_max_bandwidth = %d\n",
 			sim_time, LOG_F00, LOG_LVL4, selected_max_bandwidth);
+		fprintf(logger.file, "%.15f;CC;%s;%s selected_cw_max = %d\n",
+			sim_time, LOG_F00, LOG_LVL4, selected_cw_max);
 	}
 
 };

@@ -59,11 +59,12 @@ struct Action
 
 	int id;				///> Action identifier
 
-	// Configuration - Only channel, sensitivity, transmission power and max bandwidth are considered at this moment
+	// Configuration - Only channel, sensitivity, transmission power, max bandwidth and CW max are considered at this moment
 	int channel;		///> Channel selected
 	double cca;			///> CCA level
 	double tx_power;	///> Tx Power
 	int max_bandwidth;	///> Max bandwidth
+	int cw_max;			///> Default CW max [slots] (CW min is kept at 0)
 
 	// Full run information
 	double instantaneous_reward;    ///> Last reward experienced by playing the action
@@ -85,6 +86,7 @@ struct Action
 		printf(" * cca = %f dBm\n", ConvertPower(PW_TO_DBM, cca));
 		printf(" * tx_power = %f dBm\n", ConvertPower(PW_TO_DBM, tx_power));
 		printf(" * max_bandwidth = %d\n", max_bandwidth);
+		printf(" * cw_max = %d\n", cw_max);
 		printf("------------\n");
 	}
 
@@ -101,6 +103,7 @@ struct Action
 		LOGS(save_logs, logger.file, "%.15f;%s;%s;%s cca = %f dBm\n", sim_time, string_device, LOG_C03, LOG_LVL3, ConvertPower(PW_TO_DBM, cca));
 		LOGS(save_logs, logger.file, "%.15f;%s;%s;%s tx_power = %f dBm\n", sim_time, string_device, LOG_C03, LOG_LVL3, ConvertPower(PW_TO_DBM, tx_power));
 		LOGS(save_logs, logger.file, "%.15f;%s;%s;%s max_bandwidth = %d\n", sim_time, string_device, LOG_C03, LOG_LVL3, max_bandwidth);
+		LOGS(save_logs, logger.file, "%.15f;%s;%s;%s cw_max = %d\n", sim_time, string_device, LOG_C03, LOG_LVL3, cw_max);
 	}
 
 	/**

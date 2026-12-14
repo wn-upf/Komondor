@@ -47,12 +47,14 @@ class PreProcessor {
 		int num_arms_sensitivity;
 		int num_arms_tx_power;
 		int num_arms_max_bandwidth;
+		int num_arms_cw;
 
 		/* Parameter lists (set by agent, forwarded to ActionSpace) */
 		int    *list_of_channels;
 		double *list_of_pd_values;
 		double *list_of_tx_power_values;
 		int    *list_of_max_bandwidth;
+		int    *list_of_cw_values;
 
 	private:
 
@@ -78,6 +80,7 @@ class PreProcessor {
 			action_space.num_arms_sensitivity    = num_arms_sensitivity;
 			action_space.num_arms_tx_power       = num_arms_tx_power;
 			action_space.num_arms_max_bandwidth  = num_arms_max_bandwidth;
+			action_space.num_arms_cw             = num_arms_cw;
 			action_space.InitializeVariables();
 			/* NOTE: list_of_* pointer arrays are owned by agent.h and are assigned
 			   to pre_processor.list_of_* AFTER this call returns.  Do not forward
@@ -95,6 +98,7 @@ class PreProcessor {
 			action_space.list_of_pd_values       = list_of_pd_values;
 			action_space.list_of_tx_power_values = list_of_tx_power_values;
 			action_space.list_of_max_bandwidth   = list_of_max_bandwidth;
+			action_space.list_of_cw_values       = list_of_cw_values;
 		}
 
 		/****************************/

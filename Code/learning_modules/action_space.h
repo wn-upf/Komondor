@@ -13,7 +13,7 @@
 /**
  * action_space.h: Configuration <-> algorithm output codec
  *
- * Owns the discrete action space (channel × PD × TxPower × bandwidth)
+ * Owns the discrete action space (channel × PD × TxPower × bandwidth × CW max)
  * and converts between a raw Configuration struct and the integer/double
  * output produced by a learning algorithm.  Extracted from pre_processor.h
  * so that reward computation and action encoding are decoupled.
@@ -39,12 +39,14 @@ class ActionSpace {
 		int num_arms_sensitivity;
 		int num_arms_tx_power;
 		int num_arms_max_bandwidth;
+		int num_arms_cw;
 
 		/* Parameter lists (pointers set by caller after InitializeVariables) */
 		int    *list_of_channels;
 		double *list_of_pd_values;
 		double *list_of_tx_power_values;
 		int    *list_of_max_bandwidth;
+		int    *list_of_cw_values;		///> CW max values [slots] (CW min is kept at 0)
 
 		/* Active learning mechanism — needed only for Decode dispatch */
 		int learning_mechanism;
@@ -62,7 +64,7 @@ class ActionSpace {
 
 		/**
 		 * Allocate internal scratch buffer.
-		 * The four list_of_* arrays must be assigned by the caller afterwards.
+		 * The list_of_* arrays must be assigned by the caller afterwards.
 		 */
 		void InitializeVariables() {
 			indexes_selected_arm = new int[NUM_FEATURES_ACTIONS];
@@ -84,6 +86,7 @@ class ActionSpace {
 				action_array[i].cca          = list_of_pd_values[tmp[1]];
 				action_array[i].tx_power     = list_of_tx_power_values[tmp[2]];
 				action_array[i].max_bandwidth = list_of_max_bandwidth[tmp[3]];
+				action_array[i].cw_max       = list_of_cw_values[tmp[4]];
 				action_array[i].instantaneous_reward                = 0;
 				action_array[i].times_played                        = 0;
 				action_array[i].average_reward_since_last_cc_request = 0;
@@ -147,7 +150,18 @@ class ActionSpace {
 			indexes_selected_arm[0] = index_channel;
 			indexes_selected_arm[1] = index_pd;
 			indexes_selected_arm[2] = index_tx_power;
+			/* CW max: the initial CW of the AP (input nodes file) may not be in the
+			   agent's list, so map it to the closest available value to keep the
+			   action index valid. */
+			int index_cw(0);
+			for (int i = 1; i < num_arms_cw; i++) {
+				if (abs(config.selected_cw_max - list_of_cw_values[i])
+				    < abs(config.selected_cw_max - list_of_cw_values[index_cw]))
+					index_cw = i;
+			}
+
 			indexes_selected_arm[3] = index_max_bandwidth;
+			indexes_selected_arm[4] = index_cw;
 
 			return values2index(indexes_selected_arm);
 		}
@@ -160,7 +174,7 @@ class ActionSpace {
 		 * Apply the algorithm output to a Configuration struct.
 		 *
 		 * For MULTI_ARMED_BANDITS:  ml_output is a discrete arm index (stored
-		 *   as double for uniformity); the arm's (channel, PD, TxPower, BW)
+		 *   as double for uniformity); the arm's (channel, PD, TxPower, BW, CW max)
 		 *   tuple is written into *config.
 		 *
 		 * For RTOT_ALGORITHM: ml_output is a double pW value computed by
@@ -184,6 +198,7 @@ class ActionSpace {
 					config->selected_pd              = list_of_pd_values[indexes_selected_arm[1]];
 					config->selected_tx_power        = list_of_tx_power_values[indexes_selected_arm[2]];
 					config->selected_max_bandwidth   = list_of_max_bandwidth[indexes_selected_arm[3]];
+					config->selected_cw_max          = list_of_cw_values[indexes_selected_arm[4]];
 					break;
 				}
 				case RTOT_ALGORITHM: {
@@ -208,28 +223,42 @@ class ActionSpace {
 		/************************************/
 
 		/**
-		 * Decompose a joint arm index into per-parameter sub-indices.
-		 * Order: [channel, PD, TxPower, MaxBandwidth]
+		 * Number of values available for each tunable parameter, in the order
+		 * used to encode joint actions: [channel, PD, TxPower, MaxBandwidth, CW max]
 		 */
-		void index2values(int *indexes, int action_ix) {
-			int s_pd = num_arms_sensitivity;
-			int s_tx = num_arms_tx_power;
-			int s_bw = num_arms_max_bandwidth;
-			indexes[0] = action_ix / (s_pd * s_tx * s_bw);
-			indexes[1] = (action_ix - indexes[0] * (s_pd * s_tx * s_bw)) / (s_tx * s_bw);
-			indexes[2] = (action_ix - indexes[0] * (s_pd * s_tx * s_bw)
-			              - indexes[1] * (s_tx * s_bw)) / s_bw;
-			indexes[3] = action_ix % s_bw;
+		void GetFeatureSizes(int *sizes) {
+			sizes[0] = num_arms_channel;
+			sizes[1] = num_arms_sensitivity;
+			sizes[2] = num_arms_tx_power;
+			sizes[3] = num_arms_max_bandwidth;
+			sizes[4] = num_arms_cw;
 		}
 
 		/**
-		 * Compose per-parameter sub-indices into a single joint arm index.
+		 * Decompose a joint arm index into per-parameter sub-indices
+		 * (mixed-radix decoding; the first feature is the most significant one).
+		 * Order: [channel, PD, TxPower, MaxBandwidth, CW max]
+		 */
+		void index2values(int *indexes, int action_ix) {
+			int sizes[NUM_FEATURES_ACTIONS];
+			GetFeatureSizes(sizes);
+			for (int f = NUM_FEATURES_ACTIONS - 1; f >= 0; --f) {
+				indexes[f] = action_ix % sizes[f];
+				action_ix /= sizes[f];
+			}
+		}
+
+		/**
+		 * Compose per-parameter sub-indices into a single joint arm index
+		 * (inverse of index2values).
 		 */
 		int values2index(int *indexes) {
-			return indexes[0] * (num_arms_sensitivity * num_arms_tx_power * num_arms_max_bandwidth)
-			     + indexes[1] * (num_arms_tx_power    * num_arms_max_bandwidth)
-			     + indexes[2] * (num_arms_max_bandwidth)
-			     + indexes[3];
+			int sizes[NUM_FEATURES_ACTIONS];
+			GetFeatureSizes(sizes);
+			int index(0);
+			for (int f = 0; f < NUM_FEATURES_ACTIONS; ++f)
+				index = index * sizes[f] + indexes[f];
+			return index;
 		}
 
 		/****************************/

@@ -825,10 +825,24 @@ void Komondor :: GenerateAgents(const char *agents_filename, const char *simulat
 			}
 			// Set the length of max bandwidth to agent's field
 			agent_container[agent_ix].num_arms_max_bandwidth = num_arms_max_bandwidth;
+			// Find the length of the CW max actions array
+			tmp_agents = strdup(line_agents);
+			const char *cw_values_aux (GetField(tmp_agents, IX_AGENT_CW_VALUES));
+			std::string cw_values_text;
+			cw_values_text.append(ToString(cw_values_aux));
+			const char *cw_aux;
+			cw_aux = strtok ((char*)cw_values_text.c_str(),",");
+			int num_arms_cw (0);
+			while (cw_aux != NULL) {
+				cw_aux = strtok (NULL, ",");
+				++num_arms_cw;
+			}
+			// Set the length of CW max actions to agent's field
+			agent_container[agent_ix].num_arms_cw = num_arms_cw;
 
 			// Set the length of the total actions in the agent (combinations of parameters)
 			agent_container[agent_ix].num_arms = num_arms_channel * num_arms_sensitivity
-				* num_arms_tx_power * num_arms_max_bandwidth;
+				* num_arms_tx_power * num_arms_max_bandwidth * num_arms_cw;
 
 			// Set the simulation code for generating output files
 			agent_container[agent_ix].simulation_code.append(ToString(simulation_code_console));
@@ -954,6 +968,26 @@ void Komondor :: GenerateAgents(const char *agents_filename, const char *simulat
 					max_bandwidth_aux_2 = strtok (NULL, ",");
 					++ix;
 				}
+				// CW max values (CW min is kept at 0 when set by an agent)
+				tmp_agents = strdup(line_agents);
+				std::string cw_values_text = ToString(GetField(tmp_agents, IX_AGENT_CW_VALUES));
+				// Fill the CW max actions array
+				char *cw_aux_2;
+				char *cw_values_text_char = new char[cw_values_text.length() + 1];
+				strcpy(cw_values_text_char, cw_values_text.c_str());
+				cw_aux_2 = strtok (cw_values_text_char,",");
+				ix = 0;
+				while (cw_aux_2 != NULL) {
+					int a (atoi(cw_aux_2));
+					if (a <= 0) {
+						printf("\nERROR: CW max values in the agents file must be positive (found %d for agent %s)\n\n",
+							a, agent_container[agent_ix].wlan_code.c_str());
+						exit(EXIT_FAILURE);
+					}
+					agent_container[agent_ix].list_of_cw_values[ix] = a;
+					cw_aux_2 = strtok (NULL, ",");
+					++ix;
+				}
 				// Type of reward
 				tmp_agents = strdup(line_agents);
 				int type_of_reward (atoi(GetField(tmp_agents, IX_AGENT_TYPE_OF_REWARD)));
@@ -966,7 +1000,7 @@ void Komondor :: GenerateAgents(const char *agents_filename, const char *simulat
 				tmp_agents = strdup(line_agents);
 				int action_selection_strategy (atoi(GetField(tmp_agents, IX_AGENT_SELECTED_STRATEGY)));
 				agent_container[agent_ix].action_selection_strategy = action_selection_strategy;
-				// Socket path for external model (optional column 11; backward-compatible)
+				// Socket path for external model (optional column 12; backward-compatible)
 				tmp_agents = strdup(line_agents);
 				const char *sock_path_aux = GetField(tmp_agents, IX_AGENT_SOCKET_PATH);
 				if (sock_path_aux != NULL && strlen(sock_path_aux) > 0) {
