@@ -19,6 +19,7 @@
  *   - Node::GenerateNotification
  *   - Node::SendLogicalNack
  *   - Node::SendResponsePacket
+ *   - Node::LogPacketIdList, Node::LogPacketIds, Node::AckPacketsInFlight, Node::FailPacketsInFlight
  *   - Node::InitiateBurstPackets
  *   - Node::ScheduleTransmission
  *   - Node::PrepareNewTransmission
@@ -397,6 +398,7 @@ void Node :: SendResponsePacket(trigger_t &){
 				"%.15f;N%d;S%d;%s;%s SIFS completed after receiving CTS, sending DATA...\n",
 				SimTime(), node_params.node_id, node_state, LOG_I00, LOG_LVL3);
 			outportSelfStartTX(data_notification);
+			LogPacketIds("TX", num_packets_in_flight, NULL);
 			time_to_trigger = SimTime() + current_tx_duration;
 			trigger_toFinishTX.Set(FixTimeOffset(time_to_trigger,13,12));
 			++node_stats.data_packets_sent;
@@ -459,6 +461,7 @@ void Node :: InitiateBurstPackets(){
 			new_packet = null_notification;
 			new_packet.timestamp_generated = SimTime();
 			new_packet.packet_id = last_packet_generated_id;
+			new_packet.num_retries = 0;
 			buffer.PutPacket(new_packet);
 			++last_packet_generated_id;
 		}
@@ -475,6 +478,14 @@ void Node :: InitiateBurstPackets(){
  *   PACKET_TYPE_DATA (RTS/CTS disabled)
  */
 void Node :: ScheduleTransmission(int first_packet_type){
+	// The first limited_num_packets_aggregated packets of the buffer now belong to this
+	// attempt (final value, after every TXOP/PPDU cap of PrepareNewTransmission); they
+	// leave the buffer only when the attempt is resolved (AckPacketsInFlight /
+	// FailPacketsInFlight). The TF is sent in the middle of a MAPC TXOP and does not
+	// start a new attempt: the coordinator's DATA is planned again after it.
+	if (first_packet_type != PACKET_TYPE_TF) {
+		num_packets_in_flight = limited_num_packets_aggregated;
+	}
 
 	LOGS(node_params.save_node_logs,node_logger.file,
 		"%.15f;N%d;S%d;%s;%s -------------------------------------\n",
@@ -514,6 +525,7 @@ void Node :: ScheduleTransmission(int first_packet_type){
 		LOGS(node_params.save_node_logs,node_logger.file,
 			"%.15f;N%d;S%d;%s;%s Transmission of DATA #%d started\n",
 			SimTime(), node_params.node_id, node_state, LOG_F04, LOG_LVL3, data_notification.packet_id);
+		LogPacketIds("TX", num_packets_in_flight, NULL);
 		// 2-way path (no RTS/CTS): count DATA TX here since SendResponsePacket is never called
 		++node_stats.data_packets_sent;
 		++node_stats.data_packets_sent_per_sta[current_destination_id - node_params.node_id - 1];
@@ -547,6 +559,156 @@ void Node :: ScheduleTransmission(int first_packet_type){
 
 	trigger_toFinishTX.Set(FixTimeOffset(time_to_trigger,13,12));
 	trigger_start_backoff.Cancel();	// Safety instruction
+}
+
+/**
+ * Per-packet trace: log a list of packet IDs, compressed into ranges, e.g.
+ * "PKT TX ids=[157-170] 14 packet(s) to N1 (attempt 1/4)". Events: TX (DATA transmission
+ * started), ACKED, RETRY (attempt failed, packets kept for a retry), LOST (dropped at the
+ * retry limit), KEPT (attempt abandoned before its ACK/timeout; packets stay queued).
+ * Parsed by input/tests/buffer_accounting/check_buffer_accounting.py.
+ * @param "event" [type const char*]: event name
+ * @param "ids" [type std::vector<int>]: packet IDs
+ * @param "suffix" [type const char*]: text appended to the line
+ */
+void Node :: LogPacketIdList(const char *event, const std::vector<int> &ids, const char *suffix) {
+	if (!node_params.save_node_logs || ids.empty()) return;
+	std::string txt;
+	char tmp[48];
+	size_t i = 0;
+	while (i < ids.size()) {
+		int first = ids[i];
+		int last = first;
+		while (i + 1 < ids.size() && ids[i + 1] == last + 1) {
+			++i;
+			++last;
+		}
+		if (first == last) sprintf(tmp, "%s%d", txt.empty() ? "" : ",", first);
+		else sprintf(tmp, "%s%d-%d", txt.empty() ? "" : ",", first, last);
+		txt.append(tmp);
+		++i;
+	}
+	LOGS(node_params.save_node_logs, node_logger.file,
+		"%.15f;N%d;S%d;%s;%s PKT %s ids=[%s] %d packet(s) to N%d %s\n",
+		SimTime(), node_params.node_id, node_state, LOG_E14, LOG_LVL3,
+		event, txt.c_str(), (int) ids.size(), current_destination_id, suffix);
+}
+
+/**
+ * Per-packet trace for the first num_packets packets of the buffer.
+ * With suffix == NULL (used for TX), one line is written per attempt number, so that
+ * retransmitted packets and new packets sharing an A-MPDU are told apart.
+ * @param "event" [type const char*]: event name
+ * @param "num_packets" [type int]: number of packets from the head of the buffer
+ * @param "suffix" [type const char*]: text appended to the line, or NULL (attempt number)
+ */
+void Node :: LogPacketIds(const char *event, int num_packets, const char *suffix) {
+	if (!node_params.save_node_logs) return;
+	if (num_packets > buffer.QueueSize()) num_packets = buffer.QueueSize();
+	if (num_packets <= 0) return;
+	if (suffix != NULL) {
+		std::vector<int> ids;
+		for (int i = 0; i < num_packets; ++i) ids.push_back(buffer.m_queue[i].packet_id);
+		LogPacketIdList(event, ids, suffix);
+		return;
+	}
+	std::map<int, std::vector<int> > ids_per_retries;	// failed attempts so far -> IDs
+	for (int i = 0; i < num_packets; ++i) {
+		ids_per_retries[buffer.m_queue[i].num_retries].push_back(buffer.m_queue[i].packet_id);
+	}
+	char attempt[64];
+	for (std::map<int, std::vector<int> >::reverse_iterator it = ids_per_retries.rbegin();
+			it != ids_per_retries.rend(); ++it) {
+		sprintf(attempt, "(attempt %d/%d)", it->first + 1, node_params.max_retries + 1);
+		LogPacketIdList(event, it->second, attempt);
+	}
+}
+
+/**
+ * Number of packets of the current attempt, bounded by the buffer size (with a warning
+ * if they disagree, which would mean the in-flight bookkeeping went wrong).
+ */
+int Node :: ClampPacketsInFlight() {
+	if (num_packets_in_flight > buffer.QueueSize()) {
+		LOGS(node_params.save_node_logs, node_logger.file,
+			"%.15f;N%d;S%d;%s;%s WARNING: %d packet(s) in flight but only %d queued\n",
+			SimTime(), node_params.node_id, node_state, LOG_E14, LOG_LVL2,
+			num_packets_in_flight, buffer.QueueSize());
+		num_packets_in_flight = buffer.QueueSize();
+	}
+	return num_packets_in_flight;
+}
+
+/**
+ * The current attempt was ACKed: log its packets and remove them from the buffer.
+ * The full-buffer model (TRAFFIC_FULL_BUFFER_NO_DIFFERENTIATION) keeps its own handling:
+ * its synthetic buffer is flushed and refilled by PrepareNewTransmission before every TXOP.
+ */
+void Node :: AckPacketsInFlight() {
+	int n = ClampPacketsInFlight();
+	LogPacketIds("ACKED", n, "");
+	if (node_params.traffic_model != TRAFFIC_FULL_BUFFER_NO_DIFFERENTIATION) {
+		for (int i = 0; i < n; ++i) buffer.DelFirstPacket();
+		LOGS(node_params.save_node_logs, node_logger.file,
+			"%.15f;N%d;S%d;%s;%s Data packet/s removed from buffer (queue: %d/%d).\n",
+			SimTime(), node_params.node_id, node_state, LOG_E14, LOG_LVL3,
+			buffer.QueueSize(), PACKET_BUFFER_SIZE);
+	}
+	num_packets_in_flight = 0;
+}
+
+/**
+ * The current attempt failed (ACK or CTS/ICR timeout). Retries are counted per packet, as
+ * in 802.11 with A-MPDU and Block Ack: every packet of the attempt adds one failed attempt
+ * to its own counter; packets that exceed node_params.max_retries are dropped (logged LOST,
+ * counted in data_frames_lost_retry and removed from the buffer), the others stay queued in
+ * their order and are sent again (logged RETRY), possibly together with newer packets.
+ * The full-buffer model has no retransmissions: all its packets are counted as lost.
+ * @param "num_retained" [type int*]: output, packets kept for a retry
+ * @return number of packets dropped at the retry limit
+ */
+int Node :: FailPacketsInFlight(int *num_retained) {
+	int n = ClampPacketsInFlight();
+	*num_retained = 0;
+	num_packets_in_flight = 0;
+	if (n == 0) return 0;
+	char suffix[96];
+	if (node_params.traffic_model == TRAFFIC_FULL_BUFFER_NO_DIFFERENTIATION) {
+		LogPacketIds("LOST", n, "(full-buffer model: no retransmissions)");
+		node_stats.data_frames_lost_retry += n;
+		return n;
+	}
+	std::vector<int> lost_ids;
+	std::map<int, std::vector<int> > retry_ids;	// new retry number -> IDs
+	for (int i = 0; i < n; ++i) {
+		Notification &packet = buffer.m_queue[i];
+		++packet.num_retries;
+		if (packet.num_retries > node_params.max_retries) lost_ids.push_back(packet.packet_id);
+		else retry_ids[packet.num_retries].push_back(packet.packet_id);
+	}
+	for (std::map<int, std::vector<int> >::iterator it = retry_ids.begin(); it != retry_ids.end(); ++it) {
+		sprintf(suffix, "(retry %d/%d follows)", it->first, node_params.max_retries);
+		LogPacketIdList("RETRY", it->second, suffix);
+		*num_retained += (int) it->second.size();
+	}
+	int num_dropped = 0;
+	if (!lost_ids.empty()) {
+		sprintf(suffix, "(dropped after %d attempt(s))", node_params.max_retries + 1);
+		LogPacketIdList("LOST", lost_ids, suffix);
+		for (int i = n - 1; i >= 0; --i) {
+			if (buffer.m_queue[i].num_retries > node_params.max_retries) {
+				buffer.DeletePacketIn(i);
+				++num_dropped;
+			}
+		}
+		node_stats.data_frames_lost_retry += num_dropped;
+		LOGS(node_params.save_node_logs, node_logger.file,
+			"%.15f;N%d;S%d;%s;%s Data packet/s removed from buffer (queue: %d/%d).\n",
+			SimTime(), node_params.node_id, node_state, LOG_E14, LOG_LVL3,
+			buffer.QueueSize(), PACKET_BUFFER_SIZE);
+	}
+	if (*num_retained > 0) ++node_stats.data_packets_retried;
+	return num_dropped;
 }
 
 /**
@@ -615,27 +777,18 @@ void Node :: PrepareNewTransmission() {
 		while (buffer.QueueSize() > 0) {
 			buffer.DelFirstPacket();
 		}
-	} else if (mac_retry_pending) {
-		// Retransmissions (node_params.max_retries): the previous attempt failed but
-		// still has retry budget left (AckTimeout/CtsTimeout set this flag instead of
-		// counting a permanent loss). Keep the same packets queued -- do NOT delete
-		// them -- so the next transmission attempt resends the identical frame(s).
-		// Not supported for TRAFFIC_FULL_BUFFER_NO_DIFFERENTIATION: that model has no
-		// notion of "the same packet" to resend (see the unconditional flush above).
-		mac_retry_pending = FALSE;
-	} else if (limited_num_packets_aggregated > 0
-			&& (exchange_sequence.frame_types[0] != PACKET_TYPE_ICF
-				|| (wlan.mapc_enabled && coordinator_ap_id == NODE_ID_NONE))) {
-		// Non-full-buffer path OR MAPC coordinator at ICF time:
-		// delete only the ACKed frames from the previous TXOP.
-		// Note: for the coordinator the deletion happens here (ICF time) because
-		// limited_num_packets_aggregated is reset to 0 before the DATA call.
-		for(int i = 0; i < limited_num_packets_aggregated; ++i){
-			buffer.DelFirstPacket();
-		}
 	}
+	// Other traffic models: nothing is deleted here. The packets of an attempt are
+	// removed from the buffer when that attempt is resolved -- ACKed (STATE_RX_ACK,
+	// or ACK suppressed; AckPacketsInFlight) or, on a failure, dropped once they exceed
+	// the retry limit (AckTimeout/CtsTimeout; FailPacketsInFlight). Packets with retries left, or
+	// of an attempt abandoned before its ACK/timeout, simply stay at the head of
+	// the queue and are sent again.
+	// (Deleting here instead, using the size of the previous A-MPDU, deleted the
+	// packets of failed attempts as if ACKed and, on the MAPC Co-SR peer path, kept
+	// already-ACKed packets queued so that they were sent and counted again.)
 	LOGS(node_params.save_node_logs,node_logger.file,
-		"%.15f;N%d;S%d;%s;%s Data packet/s removed from buffer (queue: %d/%d).\n",
+		"%.15f;N%d;S%d;%s;%s Buffer before planning this attempt (queue: %d/%d).\n",
 		SimTime(), node_params.node_id, node_state, LOG_E14, LOG_LVL3,
 		buffer.QueueSize(), PACKET_BUFFER_SIZE);
 
@@ -694,6 +847,7 @@ void Node :: PrepareNewTransmission() {
 		}
 	}
 	// ********************************************************
+
 
 	// Compute all packets durations (RTS, CTS, DATA and ACK) and NAV time
 	ComputeFramesDuration(&rts_duration, &cts_duration, &data_duration, &ack_duration,
@@ -1376,7 +1530,6 @@ void Node :: MyTxFinished(trigger_t &){
 			} else if (data_notification.tx_info.ack_required == 0) {
 				// ACK suppressed (assume DATA delivered, return to contention)
 				last_transmission_successful = 1;
-				current_retry_count = 0;	// retransmissions: success clears the retry counter
 				++node_stats.data_packets_acked;
 				++node_stats.data_packets_acked_per_sta[current_destination_id - node_params.node_id - 1];
 				++performance_report.data_packets_acked;
@@ -1399,7 +1552,13 @@ void Node :: MyTxFinished(trigger_t &){
 						performance_report.max_delay = SimTime() - _pkt_ts;
 					if ((SimTime() - _pkt_ts) < performance_report.min_delay)
 						performance_report.min_delay = SimTime() - _pkt_ts;
+					LOGS(node_params.save_node_logs, node_logger.file,
+						"%.15f;N%d;S%d;%s;%s Packet delay: %f us (id: %d, generated at %f).\n",
+						SimTime(), node_params.node_id, node_state, LOG_E14, LOG_LVL4,
+						(SimTime() - _pkt_ts) * pow(10,6),
+						buffer.m_queue[_i].packet_id, _pkt_ts);
 				}
+				AckPacketsInFlight();
 				HandleContentionWindow(
 					node_params.cw_adaptation, RESET_CW, &ca_state.deterministic_bo_active,
 					&ca_state.current_cw_min, &ca_state.current_cw_max, &ca_state.cw_stage_current,
@@ -2398,7 +2557,7 @@ void Node :: HandleFinishTX_StateRxTf(const Notification &notification) {
 		return;
 	}
 	// Co-SR: apply the TX power limit assigned by the coordinator in the TF
-	limited_num_packets_aggregated = 0;   // prevent stale-packet flush on first call
+	limited_num_packets_aggregated = 0;   // recomputed by PrepareNewTransmission below
 	if (wlan.mapc_method_ids[mapc_active_group_idx] == CO_SR) {
 		sr_state.current_tx_power_sr = notification.tx_info.mapc_sr_peer_tx_power;
 		sr_state.mapc_cosr_active    = TRUE;

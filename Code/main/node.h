@@ -115,6 +115,8 @@ component Node : public TypeII{
 		void WriteReceivedConfiguration(Logger node_logger, std::string header_str, Configuration new_configuration);
 		void PrintOrWriteNodeStatistics(int write_or_print);
 		void HandleSlottedBackoffCollision();
+		int StartedSimultaneously(const Notification &a, const Notification &b);
+		void CountBackoffCollision(const Notification &lost, const Notification &other, const char *where);
 		void StartSavingLogs();
 		void RecoverFromCtsTimeout();
 		void MeasureRho();
@@ -133,6 +135,11 @@ component Node : public TypeII{
 		void StartTransmission();
 		void AbortInitialTransmission();
 		void PrepareNewTransmission();
+		void LogPacketIdList(const char *event, const std::vector<int> &ids, const char *suffix);
+		void LogPacketIds(const char *event, int num_packets, const char *suffix);
+		int  ClampPacketsInFlight();
+		void AckPacketsInFlight();
+		int  FailPacketsInFlight(int *num_retained);
 		void InitiateBurstPackets();
 		void ScheduleTransmission(int first_packet_type = PACKET_TYPE_RTS);
 
@@ -381,9 +388,8 @@ component Node : public TypeII{
 		int channel_aggregation_cca_model;			///> Flag to determine the type of CCA per bandwidth applied
 		int last_transmission_successful;			///> Flag to indicate whether the last transmission was successful or not
 
-		// Retransmissions (node_params.max_retries, see IX_MAX_RETRIES)
-		int current_retry_count;		///> Retry attempts already used for the frame currently at the head of the buffer; reset to 0 on success
-		int mac_retry_pending;			///> Set by AckTimeout/CtsTimeout when a failed attempt still has retries left; read (and cleared) by PrepareNewTransmission's buffer-deletion step so the same packets are kept queued for resend instead of being dropped
+		// Retransmissions (node_params.max_retries, see IX_MAX_RETRIES): counted per packet (Notification::num_retries)
+		int num_packets_in_flight;		///> Packets at the head of the buffer that belong to the current, still unresolved TX attempt (set by PrepareNewTransmission, trimmed after a narrower CTS). They leave the buffer only when the attempt is resolved: ACKed (AckPacketsInFlight) or, on a failure, those that exceed max_retries (FailPacketsInFlight). Packets with retries left, or of an abandoned attempt, stay queued
 
 		// Burst traffic
 		double burst_rate;				///> Average time between two packet generation bursts [bursts/s]
@@ -885,8 +891,7 @@ void Node :: InitializeVariables() {
 	ca_state.remaining_backoff = 0;
 	node_stats.num_new_backoff_computations = 0;
 	last_transmission_successful = 0;
-	current_retry_count = 0;
-	mac_retry_pending = 0;
+	num_packets_in_flight = 0;
 
 	node_stats.data_packets_acked = 0;
 	node_stats.data_frames_acked = 0;
@@ -1002,6 +1007,7 @@ void Node :: InitializeVariables() {
 
 	/* NULL notification for Valgrind issues */
 	null_notification.packet_id = -1;
+	null_notification.num_retries = 0;
 	null_notification.packet_type = -1;
 	null_notification.source_id = -1;
 	null_notification.destination_id = -1;
@@ -1042,6 +1048,7 @@ void Node :: InitializeVariables() {
 	node_stats.throughput_loss = 0;
 	node_stats.data_packets_lost = 0;
 	node_stats.data_packets_retried = 0;
+	node_stats.data_frames_lost_retry = 0;
 	node_stats.num_bo_collisions = 0;
 	node_stats.rts_cts_lost = 0;
 	node_stats.num_tx_init_not_possible = 0;

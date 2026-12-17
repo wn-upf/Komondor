@@ -177,6 +177,7 @@ struct Notification
 	int modulation_id;			///> Modulation being used during the transmission
 	double timestamp;			///> Timestamp when notification is sent
 	double timestamp_generated;	///> Timestamp when notification was generated
+	int num_retries;			///> Buffered packets only: failed transmission attempts so far (0 = never failed). The packet is dropped once it exceeds node_params.max_retries
 	int mapc_group_id;			///> MAPC group ID (0 = standard frame; >0 = group-addressed MAPC)
 	int mapc_target_ap_id;		///> For ICF: node_id of the ONE coordinated AP that should respond with ICR (-1 = all)
 	int mapc_has_data;			///> ICR: TRUE if coordinated AP has data to send in this TXOP

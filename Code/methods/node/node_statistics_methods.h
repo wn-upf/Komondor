@@ -340,6 +340,8 @@ void Node :: PrintOrWriteNodeStatistics(int write_or_print){
 				printf("%s Frames ACKed = %d, Av. frames ACKed per packet = %.2f\n",
 					LOG_LVL2, node_stats.data_frames_acked,
 					node_stats.data_packets_acked > 0 ? (double)node_stats.data_frames_acked/node_stats.data_packets_acked : 0.0);
+				printf("%s Frames discarded at retry limit = %d - Frames still queued at end = %d\n",
+					LOG_LVL2, node_stats.data_frames_lost_retry, buffer.QueueSize());
 				// Data packets sent and lost
 				printf("%s Buffer: packets generated = %.0f (%.2f pkt/s) - Packets dropped = %.0f  (%f %% drop ratio)\n",
 					LOG_LVL2, node_stats.num_packets_generated, node_stats.num_packets_generated / SimTime(), node_stats.num_packets_dropped, node_stats.generation_drop_ratio);
@@ -527,8 +529,8 @@ void Node :: PrintOrWriteNodeStatistics(int write_or_print){
 				// STAs don't get the full per-AP report above, but they're the ones that
 				// actually detect backoff collisions on downlink traffic (they're the
 				// receiver deciding loss_reason == PACKET_LOST_BO_COLLISION).
-				printf("------- %s (N%d) ------\n", node_params.node_code.c_str(), node_params.node_id);
-				printf("%s Backoff collisions detected (as receiver) = %d\n",
+				printf("\n------- %s (N%d) ------\n", node_params.node_code.c_str(), node_params.node_id);
+				printf("%s Backoff collisions detected (as receiver) = %d\n\n",
 					LOG_LVL2, node_stats.num_bo_collisions);
 			}
 			break;

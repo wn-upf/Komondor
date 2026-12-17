@@ -16,6 +16,7 @@ struct NodeStatistics {
 	int    data_packets_acked;				///> Own A-MPDUs (data transmissions) that have been ACKed
 	int    data_frames_acked;				///> Own individual MPDUs that have been ACKed (frames/packets = avg aggregation)
 	int    data_packets_lost;				///> Own A-MPDUs that have been collided or lost (permanently -- retries exhausted or disabled)
+	int    data_frames_lost_retry;			///> Own MPDUs discarded because their A-MPDU exhausted the retry limit (frames of the data_packets_lost / final RTS-CTS failures)
 	int    data_packets_retried;			///> Own A-MPDUs that failed but were kept queued for a retry attempt (node_params.max_retries > 0), not counted in data_packets_lost
 	int    rts_cts_lost;
 	int    rts_lost_slotted_bo;				///> Number of RTS packets lost due to slotted BO

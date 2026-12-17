@@ -200,6 +200,7 @@ int ProcessNack(LogicalNack logical_nack, int node_id, Logger node_logger, int n
 				break;
 			}
 
+			case PACKET_LOST_CONSTANT_PER:
 			case PACKET_LOST_SINR_PROB:{	// Packet lost due to SINR probability (deprecated)
 
 				if(save_node_logs) fprintf(node_logger.file, "%.12f;N%d;S%d;%s;%s Packet lost due constant PER or due to the BER (%f) "

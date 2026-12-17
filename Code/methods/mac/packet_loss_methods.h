@@ -77,11 +77,11 @@ void HandlePacketLoss(int type, double *total_time_lost_in_num_channels, double 
 //	printf("node_id = %d\n", node_id);
 //	printf("rts_cts_lost_per_sta = %d\n", (*rts_cts_lost_per_sta)[destination_id-node_id-1]);
 
-	// count_as_permanent_loss = FALSE (node_params.max_retries > 0 and a retry attempt
-	// is still available, see AckTimeout/CtsTimeout): the airtime was genuinely wasted
-	// either way, so that accounting always happens, but the packet isn't counted as a
-	// final loss yet -- it's kept queued for a retry instead (node_packet_methods.h's
-	// buffer-deletion step, guarded by mac_retry_pending).
+	// count_as_permanent_loss = FALSE (node_params.max_retries > 0 and every packet of
+	// the failed attempt still has a retry left, see AckTimeout/CtsTimeout): the airtime
+	// was genuinely wasted either way, so that accounting always happens, but the attempt
+	// isn't counted as a final loss -- its packets stay queued for a retry
+	// (Node::FailPacketsInFlight).
 	if(type == PACKET_TYPE_DATA) {
 		for(int c = current_left_channel; c <= current_right_channel; c++){
 			total_time_lost_per_channel[c] += current_tx_duration;
@@ -175,6 +175,31 @@ int CanDecodePacket(int primary_channel, Notification notification,
 }
 
 /**
+* Readable name of a loss reason (PACKET_LOST_* / PACKET_NOT_LOST), for the logs.
+* @param "loss_reason" [type int]: loss reason
+* @return name of the loss reason
+*/
+const char* LossReasonName(int loss_reason){
+	switch(loss_reason){
+		case PACKET_NOT_LOST:					return "not lost";
+		case PACKET_LOST_DESTINATION_TX:		return "destination was transmitting";
+		case PACKET_LOST_LOW_SIGNAL:			return "signal below the PD threshold";
+		case PACKET_LOST_INTERFERENCE:			return "interference: SINR below the capture-effect threshold";
+		case PACKET_LOST_PURE_COLLISION:		return "pure collision";
+		case PACKET_LOST_LOW_SIGNAL_AND_RX:		return "already receiving and new signal below the PD threshold";
+		case PACKET_LOST_SINR_PROB:				return "SINR probability";
+		case PACKET_ACK_LOST:					return "ACK lost";
+		case PACKET_LOST_RX_IN_NAV:				return "received while in NAV";
+		case PACKET_LOST_BO_COLLISION:			return "collision: simultaneous backoff";
+		case PACKET_LOST_OUTSIDE_CH_RANGE:		return "outside the receiver's primary channel";
+		case PACKET_LOST_CAPTURE_EFFECT:		return "capture effect no longer met";
+		case PACKET_IGNORED_SPATIAL_REUSE:		return "ignored by spatial reuse";
+		case PACKET_LOST_CONSTANT_PER:			return "constant PER draw";
+		default:								return "unknown";
+	}
+}
+
+/**
 * Compute notification loss according to SINR received and other parameters
 * @param "primary_channel" [type int]: primary channel
 * @param "incoming_notification" [type Notification]: notification that was being decoded after detecting the newest one
@@ -217,8 +242,8 @@ int IsPacketLost(int primary_channel, Notification incoming_notification, Notifi
 //						hidden_nodes_list[new_notification.source_id] = TRUE;
 					} else if (sinr < capture_effect){	// Capture effect not accomplished
 						loss_reason = PACKET_LOST_INTERFERENCE;
-					} else {	// Incoming packet lost due to PER
-						loss_reason = PACKET_LOST_SINR_PROB;
+					} else {	// Decodable signal, but dropped by the constant-PER draw (AttemptToDecodePacket)
+						loss_reason = PACKET_LOST_CONSTANT_PER;
 					}
 				}
 

@@ -232,6 +232,7 @@ void Node :: InportNewPacketGenerated(){
 				new_packet = null_notification;
 				new_packet.timestamp_generated = SimTime();
 				new_packet.packet_id = last_packet_generated_id;
+				new_packet.num_retries = 0;
 				buffer.PutPacket(new_packet);
 
 				LOGS(node_params.save_node_logs,node_logger.file,
@@ -299,6 +300,7 @@ void Node :: InportNewPacketGenerated(){
 					Notification new_packet;
 					new_packet.timestamp_generated = SimTime();
 					new_packet.packet_id = last_packet_generated_id;
+					new_packet.num_retries = 0;
 					buffer.PutPacket(new_packet);
 
 					LOGS(node_params.save_node_logs,node_logger.file,

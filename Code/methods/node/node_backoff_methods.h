@@ -215,6 +215,14 @@ void Node :: RestartNode(int called_by_time_out){
 	flag_apply_new_configuration = FALSE; // Turn flag off
 	//PrintNodeInfo(INFO_DETAIL_LEVEL_2);
 
+	// An attempt that ends here without having been resolved (no ACK, no ACK/CTS timeout:
+	// e.g., aborted by a collision or a NAV) keeps its packets at the head of the queue;
+	// they are simply sent again in the next attempt.
+	if (num_packets_in_flight > 0) {
+		LogPacketIds("KEPT", num_packets_in_flight, "(attempt abandoned before ACK/timeout; packets stay queued)");
+		num_packets_in_flight = 0;
+	}
+
 	// Reinitialize parameters
 	node_state = STATE_SENSING;
 	current_tx_duration = 0;

@@ -36,26 +36,18 @@ void Node :: AckTimeout(trigger_t &){
 		}
 	}
 
-	// Retransmissions (node_params.max_retries, IX_MAX_RETRIES): if this frame still has
-	// retry budget left, don't count it as a final loss yet -- mac_retry_pending tells
-	// PrepareNewTransmission's buffer-deletion step (node_packet_methods.h) to keep the
-	// same packets queued for another attempt instead of dropping them. CW still
-	// escalates and the node still restarts exactly as on a permanent loss (802.11
-	// doesn't reset CW between retries of the same frame either -- only on eventual
-	// success or once the retry limit is exhausted).
-	int _will_retry = (node_params.max_retries > 0 && current_retry_count < node_params.max_retries);
-	if (_will_retry) {
-		++current_retry_count;
-		mac_retry_pending = TRUE;
-		++node_stats.data_packets_retried;
-	} else {
-		current_retry_count = 0;
-		mac_retry_pending = FALSE;
-	}
+	// Retransmissions (node_params.max_retries, IX_MAX_RETRIES), counted per packet:
+	// packets that still have retries left stay queued for another attempt, the others
+	// are dropped (FailPacketsInFlight). The attempt counts as a permanent loss
+	// (data_packets_lost) if at least one of its packets was dropped. The CW is increased
+	// on every failed attempt, including the one that drops a packet.
+	int _num_retained = 0;
+	int _num_dropped = FailPacketsInFlight(&_num_retained);
+	int _count_as_lost = (_num_dropped > 0 || _num_retained == 0);
 
 	HandlePacketLoss(PACKET_TYPE_DATA, node_stats.total_time_lost_in_num_channels, node_stats.total_time_lost_per_channel,
 		node_stats.data_packets_lost, node_stats.rts_cts_lost, &node_stats.data_packets_lost_per_sta, &node_stats.rts_cts_lost_per_sta, current_right_channel,
-		current_left_channel,current_tx_duration, node_params.node_id, current_destination_id, !_will_retry);
+		current_left_channel,current_tx_duration, node_params.node_id, current_destination_id, _count_as_lost);
 
 	// Update EWMA: ACK timed out — link quality drop for this destination
 	if (current_destination_id >= 0
@@ -71,12 +63,12 @@ void Node :: AckTimeout(trigger_t &){
 	for(int c = current_left_channel; c <= current_right_channel; ++c){
 		performance_report.total_time_lost_per_channel[c] += current_tx_duration;
 	}
-	if (!_will_retry) performance_report.data_packets_lost++;
+	if (_count_as_lost) performance_report.data_packets_lost++;
 
 	LOGS(node_params.save_node_logs,node_logger.file,
-		"%.15f;N%d;S%d;%s;%s  ACK TIMEOUT! Data packet %d %s (retry %d/%d)\n",
+		"%.15f;N%d;S%d;%s;%s  ACK TIMEOUT! Data packet %d: %d packet(s) kept for a retry, %d dropped (max_retries = %d)\n",
 		SimTime(), node_params.node_id, node_state, LOG_D17, LOG_LVL4,
-		packet_id, _will_retry ? "will be retried" : "lost", current_retry_count, node_params.max_retries);
+		packet_id, _num_retained, _num_dropped, node_params.max_retries);
 
 	LOGS(node_params.save_node_logs,node_logger.file,
 		"%.15f;N%d;S%d;%s;%s Handling contention window\n",
@@ -118,28 +110,22 @@ void Node :: CtsTimeout(trigger_t &){
 		return;
 	}
 
-	// Retransmissions: see the matching comment in AckTimeout. RTS/CTS failure also
-	// consumes a retry attempt for the frame it was protecting.
-	int _will_retry = (node_params.max_retries > 0 && current_retry_count < node_params.max_retries);
-	if (_will_retry) {
-		++current_retry_count;
-		mac_retry_pending = TRUE;
-		++node_stats.data_packets_retried;
-	} else {
-		current_retry_count = 0;
-		mac_retry_pending = FALSE;
-	}
+	// Retransmissions: see the matching comment in AckTimeout. An RTS/CTS (or ICF/ICR)
+	// failure also counts as a failed attempt for the packets it was protecting.
+	int _num_retained = 0;
+	int _num_dropped = FailPacketsInFlight(&_num_retained);
+	int _count_as_lost = (_num_dropped > 0 || _num_retained == 0);
 
 	HandlePacketLoss(PACKET_TYPE_CTS, node_stats.total_time_lost_in_num_channels, node_stats.total_time_lost_per_channel,
 		node_stats.data_packets_lost, node_stats.rts_cts_lost, &node_stats.data_packets_lost_per_sta, &node_stats.rts_cts_lost_per_sta, current_right_channel,
-		current_left_channel,current_tx_duration, node_params.node_id, current_destination_id, !_will_retry);
-	if (!_will_retry) performance_report.rts_cts_lost++;
+		current_left_channel,current_tx_duration, node_params.node_id, current_destination_id, _count_as_lost);
+	if (_count_as_lost) performance_report.rts_cts_lost++;
 
 	LOGS(node_params.save_node_logs,node_logger.file, "%.15f;N%d;S%d;%s;%s ---------------------------------------------\n",
 		SimTime(), node_params.node_id, node_state, LOG_D17, LOG_LVL1);
-	LOGS(node_params.save_node_logs,node_logger.file, "%.15f;N%d;S%d;%s;%s CTS TIMEOUT! RTS-CTS packet %s (retry %d/%d)\n",
+	LOGS(node_params.save_node_logs,node_logger.file, "%.15f;N%d;S%d;%s;%s CTS TIMEOUT! %d packet(s) kept for a retry, %d dropped (max_retries = %d)\n",
 		SimTime(), node_params.node_id, node_state, LOG_D17, LOG_LVL2,
-		_will_retry ? "will be retried" : "lost", current_retry_count, node_params.max_retries);
+		_num_retained, _num_dropped, node_params.max_retries);
 
 	LOGS(node_params.save_node_logs,node_logger.file,
 		"%.15f;N%d;S%d;%s;%s Handling contention window\n",

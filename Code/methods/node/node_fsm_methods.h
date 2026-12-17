@@ -32,6 +32,32 @@
 #define NODE_FSM_METHODS_H
 
 /**
+ * Whether two transmissions started at the "same" time, i.e. their backoffs expired in the
+ * same slot (start times closer than MAX_DIFFERENCE_SAME_TIME).
+ */
+int Node :: StartedSimultaneously(const Notification &a, const Notification &b) {
+	return fabs(a.timestamp - b.timestamp) < MAX_DIFFERENCE_SAME_TIME;
+}
+
+/**
+ * Count (node_stats.num_bo_collisions) and log a simultaneous-backoff collision detected by this
+ * node as receiver. Every site that labels a loss PACKET_LOST_BO_COLLISION goes through here.
+ * @param "lost" [type Notification]: frame this node failed to receive
+ * @param "other" [type Notification]: frame that started at the same time and caused the loss
+ * @param "where" [type const char*]: short description of the detection site (for the log)
+ */
+void Node :: CountBackoffCollision(const Notification &lost, const Notification &other, const char *where) {
+	++node_stats.num_bo_collisions;
+	LOGS(node_params.save_node_logs, node_logger.file,
+		"%.15f;N%d;S%d;%s;%s BACKOFF COLLISION #%d (%s): frame #%d (type %d) N%d->N%d lost; "
+		"frame #%d (type %d) N%d->N%d started %.3f ns apart (SINR = %.2f dB)\n",
+		SimTime(), node_params.node_id, node_state, LOG_D19, LOG_LVL3, node_stats.num_bo_collisions, where,
+		lost.packet_id, lost.packet_type, lost.source_id, lost.destination_id,
+		other.packet_id, other.packet_type, other.source_id, other.destination_id,
+		fabs(lost.timestamp - other.timestamp) * 1e9, ConvertPower(LINEAR_TO_DB, current_sinr));
+}
+
+/**
  * Handle InportSomeNodeStartTX for STATE_SENSING
  * Called when some node (this one included) starts a transmission
  * @param "notification" [type Notification]: notification containing the information of the transmission start perceived
@@ -92,17 +118,16 @@ void Node :: HandleStartTX_StateSensing(const Notification &notification) {
 
 				// Check if lost due to BO collision
 				if(loss_reason == PACKET_LOST_INTERFERENCE){
-					if(fabs(outrange_nav_notification.timestamp - notification.timestamp)
-						< MAX_DIFFERENCE_SAME_TIME){
+					if(StartedSimultaneously(outrange_nav_notification, notification)){
 						loss_reason = PACKET_LOST_BO_COLLISION;
-						++node_stats.num_bo_collisions;
+						CountBackoffCollision(notification, outrange_nav_notification, "sensing, RTS/ICF to me");
 					}
 				}
 
 				LOGS(node_params.save_node_logs,node_logger.file,
-					"%.15f;N%d;S%d;%s;%s Reception of notification %d from N%d CANNOT be started because of reason %d\n",
+					"%.15f;N%d;S%d;%s;%s Reception of notification %d from N%d CANNOT be started because of reason %d (%s)\n",
 					SimTime(), node_params.node_id, node_state, LOG_D15, LOG_LVL4, notification.packet_id,
-					notification.source_id, loss_reason);
+					notification.source_id, loss_reason, LossReasonName(loss_reason));
 
 				if(node_params.nack_activated) {
 					// Send logical NACK to transmitter sending incoming notification for indicating the loss reason
@@ -160,6 +185,10 @@ void Node :: HandleStartTX_StateSensing(const Notification &notification) {
 					power_rx_interest, node_params.constant_per, node_params.node_id, node_params.capture_effect_model);
 
 			if(loss_reason != PACKET_NOT_LOST) {
+				LOGS(node_params.save_node_logs,node_logger.file,
+					"%.15f;N%d;S%d;%s;%s Reception of DATA #%d from N%d CANNOT be started because of reason %d (%s) (SINR = %f dB)\n",
+					SimTime(), node_params.node_id, node_state, LOG_D15, LOG_LVL4, notification.packet_id,
+					notification.source_id, loss_reason, LossReasonName(loss_reason), ConvertPower(LINEAR_TO_DB, current_sinr));
 
 				if(node_params.nack_activated) {
 					logical_nack = GenerateLogicalNack(notification.packet_type, notification.packet_id,
@@ -399,9 +428,9 @@ void Node :: HandleStartTX_StateSensing(const Notification &notification) {
 			} else { // Frame cannot be decoded.
 
 				LOGS(node_params.save_node_logs,node_logger.file,
-					"%.15f;N%d;S%d;%s;%s Frame sent by N%d could not be decoded for reason %d\n",
+					"%.15f;N%d;S%d;%s;%s Frame sent by N%d could not be decoded for reason %d (%s)\n",
 					SimTime(), node_params.node_id, node_state, LOG_D08, LOG_LVL3,
-					notification.source_id, loss_reason);
+					notification.source_id, loss_reason, LossReasonName(loss_reason));
 
 				// Save NAV notification for comparing timestamps in case of need
 				outrange_nav_notification = notification;
@@ -511,10 +540,10 @@ void Node :: HandleStartTX_StateNav(const Notification &notification) {
 					// (already armed for the round's duration) and let the transmitting
 					// AP's own ACK timeout handle recovery, like any normal failed link.
 					LOGS(node_params.save_node_logs, node_logger.file,
-						"%.15f;N%d;S%d;%s;%s Co-BF/Co-SR DATA from own AP N%d lost (reason %d, SINR = %.2f dB) "
+						"%.15f;N%d;S%d;%s;%s Co-BF/Co-SR DATA from own AP N%d lost (reason %d (%s), SINR = %.2f dB) "
 						"-- real interference failure (residual beam/power-policy), not a BO collision. Staying in NAV.\n",
 						SimTime(), node_params.node_id, node_state, LOG_D16, LOG_LVL3,
-						notification.source_id, loss_reason, ConvertPower(LINEAR_TO_DB, current_sinr));
+						notification.source_id, loss_reason, LossReasonName(loss_reason), ConvertPower(LINEAR_TO_DB, current_sinr));
 
 					if(node_params.nack_activated) {
 						logical_nack = GenerateLogicalNack(notification.packet_type,
@@ -525,8 +554,20 @@ void Node :: HandleStartTX_StateNav(const Notification &notification) {
 
 				} else {
 
-					loss_reason = PACKET_LOST_BO_COLLISION;
-					++node_stats.num_bo_collisions;
+					// Only a simultaneous start (the frame that put us in NAV started in the
+					// same slot) that ruins the SINR is a backoff collision. Any other loss
+					// (constant-PER draw, weak signal, ...) keeps its real reason.
+					if((nav_collision || inter_bss_nav_collision)
+							&& loss_reason == PACKET_LOST_INTERFERENCE) {
+						loss_reason = PACKET_LOST_BO_COLLISION;
+						CountBackoffCollision(notification, nav_notification, "in NAV, DATA to me");
+					} else {
+						LOGS(node_params.save_node_logs,node_logger.file,
+							"%.15f;N%d;S%d;%s;%s Reception of DATA #%d from N%d (arrived in NAV) CANNOT be started because of reason %d (%s) (SINR = %f dB)\n",
+							SimTime(), node_params.node_id, node_state, LOG_D15, LOG_LVL4, notification.packet_id,
+							notification.source_id, loss_reason, LossReasonName(loss_reason),
+							ConvertPower(LINEAR_TO_DB, current_sinr));
+					}
 
 					if(!node_is_transmitter) {
 						trigger_NAV_timeout.Cancel();
@@ -610,8 +651,18 @@ void Node :: HandleStartTX_StateNav(const Notification &notification) {
 
 				if(loss_reason != PACKET_NOT_LOST) {	// If RTS IS LOST, send logical Nack
 
-					loss_reason = PACKET_LOST_BO_COLLISION;
-					++node_stats.num_bo_collisions;
+					// The enclosing branch already established a simultaneous start
+					// (nav_collision); it is a backoff collision only if the loss is
+					// interference. A weak RTS keeps its real reason.
+					if(loss_reason == PACKET_LOST_INTERFERENCE) {
+						loss_reason = PACKET_LOST_BO_COLLISION;
+						CountBackoffCollision(notification, nav_notification, "in NAV, RTS to me");
+					} else {
+						LOGS(node_params.save_node_logs,node_logger.file,
+							"%.15f;N%d;S%d;%s;%s Reception of RTS #%d from N%d (arrived in NAV) CANNOT be started because of reason %d (%s)\n",
+							SimTime(), node_params.node_id, node_state, LOG_D15, LOG_LVL4, notification.packet_id,
+							notification.source_id, loss_reason, LossReasonName(loss_reason));
+					}
 
 					if(!node_is_transmitter) {
 
@@ -640,9 +691,10 @@ void Node :: HandleStartTX_StateNav(const Notification &notification) {
 
 					if(node_params.nack_activated) {
 						LOGS(node_params.save_node_logs,node_logger.file,
-							"%.15f;N%d;S%d;%s;%s RTS cannot be decoded (SINR = %f dB) -> Sending NACK corresponding to BO collision to N%d\n",
+							"%.15f;N%d;S%d;%s;%s RTS cannot be decoded (SINR = %f dB) -> Sending NACK with reason %d (%s) to N%d\n",
 							SimTime(), node_params.node_id, node_state, LOG_D16, LOG_LVL5,
-							ConvertPower(LINEAR_TO_DB, current_sinr), notification.source_id);
+							ConvertPower(LINEAR_TO_DB, current_sinr), loss_reason, LossReasonName(loss_reason),
+							notification.source_id);
 						logical_nack = GenerateLogicalNack(notification.packet_type,
 							notification.packet_id, node_params.node_id, notification.source_id,
 							NODE_ID_NONE, loss_reason, BER, current_sinr);
@@ -875,9 +927,9 @@ void Node :: HandleStartTX_StateNav(const Notification &notification) {
 					if(notification.packet_type == PACKET_TYPE_RTS
 							||  notification.packet_type == PACKET_TYPE_CTS){
 						LOGS(node_params.save_node_logs, node_logger.file,
-							"%.15f;N%d;S%d;%s;%s RTS/CTS sent from N%d could not be decoded for reason %d\n",
+							"%.15f;N%d;S%d;%s;%s RTS/CTS sent from N%d could not be decoded for reason %d (%s)\n",
 							SimTime(), node_params.node_id, node_state, LOG_D08, LOG_LVL3,
-							notification.source_id, loss_reason);
+							notification.source_id, loss_reason, LossReasonName(loss_reason));
 					}
 				}
 			}
@@ -964,10 +1016,9 @@ void Node :: HandleStartTX_StateRxData(const Notification &notification) {
 							SimTime(), node_params.node_id, node_state, LOG_D19, LOG_LVL4, receiving_from_node_id);
 						loss_reason = PACKET_LOST_PURE_COLLISION;
 						// If two or more packets sent at the same time
-						if(fabs(notification.timestamp - incoming_notification.timestamp) < MAX_DIFFERENCE_SAME_TIME){
-							// SERGIO HandleSlottedBackoffCollision();
+						if(StartedSimultaneously(notification, incoming_notification)){
 							loss_reason = PACKET_LOST_BO_COLLISION;
-							++node_stats.num_bo_collisions;
+							CountBackoffCollision(incoming_notification, notification, "receiving, pure collision");
 							if(!node_is_transmitter) {
 								time_to_trigger = SimTime() + MAX_DIFFERENCE_SAME_TIME;
 								trigger_NAV_timeout.Set(FixTimeOffset(time_to_trigger,13,12));
@@ -1033,9 +1084,9 @@ void Node :: HandleStartTX_StateRxData(const Notification &notification) {
 							SimTime(), node_params.node_id, node_state, LOG_D19, LOG_LVL4, receiving_from_node_id);
 						loss_reason = PACKET_LOST_PURE_COLLISION;
 						// If two or more packets sent at the same time
-						if(fabs(notification.timestamp - incoming_notification.timestamp) < MAX_DIFFERENCE_SAME_TIME) {
+						if(StartedSimultaneously(notification, incoming_notification)) {
 							loss_reason = PACKET_LOST_BO_COLLISION;
-							++node_stats.num_bo_collisions;
+							CountBackoffCollision(incoming_notification, notification, "receiving, pure collision");
 							if(!node_is_transmitter) {
 								time_to_trigger = SimTime() + MAX_DIFFERENCE_SAME_TIME;
 								trigger_NAV_timeout.Set(FixTimeOffset(time_to_trigger,13,12));
@@ -1129,8 +1180,8 @@ void Node :: HandleStartTX_StateRxData(const Notification &notification) {
 		// TODO: method for checking whether the detected transmission can be decoded or not
 		// ...
 
-		LOGS(node_params.save_node_logs, node_logger.file, "%.15f;N%d;S%d;%s;%s loss_reason = %d\n",
-			SimTime(), node_params.node_id, node_state, LOG_D19, LOG_LVL4, loss_reason);
+		LOGS(node_params.save_node_logs, node_logger.file, "%.15f;N%d;S%d;%s;%s loss_reason = %d (%s)\n",
+			SimTime(), node_params.node_id, node_state, LOG_D19, LOG_LVL4, loss_reason, LossReasonName(loss_reason));
 
 		if(loss_reason != PACKET_NOT_LOST) { 	// If ongoing packet reception IS LOST
 
@@ -1142,12 +1193,18 @@ void Node :: HandleStartTX_StateRxData(const Notification &notification) {
 						"%.15f;N%d;S%d;%s;%s Collision by interferences!\n",
 						SimTime(), node_params.node_id, node_state, LOG_D19, LOG_LVL4);
 
-						// If two or more packets sent at the same time
-					if(node_state == STATE_RX_RTS && notification.packet_type == PACKET_TYPE_RTS){
-						if(fabs(notification.timestamp - incoming_notification.timestamp) < MAX_DIFFERENCE_SAME_TIME){
-							loss_reason = PACKET_LOST_BO_COLLISION;
-							++node_stats.num_bo_collisions;
-						}
+					// If two or more packets sent at the same time: the frame being received and
+					// the new one both opened a TXOP (RTS or DATA) in the same slot. Co-BF/Co-SR
+					// overlaps are simultaneous by design and are not backoff collisions.
+					if(_mapc_overlap_g < 0
+							&& loss_reason == PACKET_LOST_INTERFERENCE
+							&& (incoming_notification.packet_type == PACKET_TYPE_RTS
+								|| incoming_notification.packet_type == PACKET_TYPE_DATA)
+							&& (notification.packet_type == PACKET_TYPE_RTS
+								|| notification.packet_type == PACKET_TYPE_DATA)
+							&& StartedSimultaneously(notification, incoming_notification)){
+						loss_reason = PACKET_LOST_BO_COLLISION;
+						CountBackoffCollision(incoming_notification, notification, "receiving, interference");
 					}
 					// Send logical NACK to ongoing transmitter
 					if (node_params.nack_activated) {
@@ -1169,10 +1226,10 @@ void Node :: HandleStartTX_StateRxData(const Notification &notification) {
 						// unaffected exchange still completes normally.
 						LOGS(node_params.save_node_logs, node_logger.file,
 							"%.15f;N%d;S%d;%s;%s Co-BF/Co-SR: ongoing DATA reception from N%d lost to peer AP's "
-							"simultaneous DATA (reason %d, SINR = %.2f dB) -- real interference, not a "
+							"simultaneous DATA (reason %d (%s), SINR = %.2f dB) -- real interference, not a "
 							"hidden-node collision, but reception failed. Restarting node.\n",
 							SimTime(), node_params.node_id, node_state, LOG_D19, LOG_LVL3,
-							incoming_notification.source_id, loss_reason, ConvertPower(LINEAR_TO_DB, current_sinr));
+							incoming_notification.source_id, loss_reason, LossReasonName(loss_reason), ConvertPower(LINEAR_TO_DB, current_sinr));
 					}
 					RestartNode(FALSE);
 					break;
@@ -1237,9 +1294,9 @@ void Node :: HandleStartTX_StateWaitAck(const Notification &notification) {
 					&& loss_reason != PACKET_LOST_OUTSIDE_CH_RANGE) {	// If ACK packet IS LOST, send logical Nack
 
 				LOGS(node_params.save_node_logs, node_logger.file,
-						"%.15f;N%d;S%d;%s;%s Reception of notification %d from N%d CANNOT be started because of reason %d\n",
+						"%.15f;N%d;S%d;%s;%s Reception of notification %d from N%d CANNOT be started because of reason %d (%s)\n",
 						SimTime(), node_params.node_id, node_state, LOG_D15, LOG_LVL4, notification.packet_id,
-						notification.source_id, loss_reason);
+						notification.source_id, loss_reason, LossReasonName(loss_reason));
 
 				if(node_params.nack_activated){
 					// Send logical NACK to ACK transmitter
@@ -1379,9 +1436,9 @@ void Node :: HandleStartTX_StateWaitCts(const Notification &notification) {
 					&& loss_reason != PACKET_LOST_OUTSIDE_CH_RANGE)  {	// If CTS packet IS LOST, send logical Nack
 
 				LOGS(node_params.save_node_logs, node_logger.file,
-					"%.15f;N%d;S%d;%s;%s Reception of notification %d from N%d CANNOT be started because of reason %d\n",
+					"%.15f;N%d;S%d;%s;%s Reception of notification %d from N%d CANNOT be started because of reason %d (%s)\n",
 					SimTime(), node_params.node_id, node_state, LOG_D15, LOG_LVL4, notification.packet_id,
-					notification.source_id, loss_reason);
+					notification.source_id, loss_reason, LossReasonName(loss_reason));
 
 				if(node_params.nack_activated){
 					// Send logical NACK to ACK transmitter
@@ -1476,9 +1533,9 @@ void Node :: HandleStartTX_StateWaitData(const Notification &notification) {
 				&& loss_reason != PACKET_LOST_OUTSIDE_CH_RANGE)  {	// If DATA packet IS LOST, send logical Nack
 
 				LOGS(node_params.save_node_logs, node_logger.file,
-					"%.15f;N%d;S%d;%s;%s Reception of notification %d from N%d CANNOT be started because of reason %d\n",
+					"%.15f;N%d;S%d;%s;%s Reception of notification %d from N%d CANNOT be started because of reason %d (%s)\n",
 					SimTime(), node_params.node_id, node_state, LOG_D15, LOG_LVL4, notification.packet_id,
-					notification.source_id, loss_reason);
+					notification.source_id, loss_reason, LossReasonName(loss_reason));
 
 				if(node_params.nack_activated){
 					// Send logical NACK to DATA transmitter
@@ -2234,7 +2291,6 @@ void Node :: InportSomeNodeFinishTX(Notification &notification){
 
 						// Mark the previous transmission as successful
 						last_transmission_successful = 1;
-						current_retry_count = 0;	// retransmissions: success clears the retry counter
 
 						// Update EWMA: ACK received — reliability is confirmed for this destination
 						if (current_destination_id >= 0
@@ -2290,15 +2346,21 @@ void Node :: InportSomeNodeFinishTX(Notification &notification){
 								performance_report.min_delay = (SimTime() - pkt_ts);
 							}
 							LOGS(node_params.save_node_logs,node_logger.file,
-								"%.15f;N%d;S%d;%s;%s Packet delay: %f us (generated at %f).\n",
+								"%.15f;N%d;S%d;%s;%s Packet delay: %f us (id: %d, generated at %f).\n",
 								SimTime(), node_params.node_id, node_state, LOG_E14, LOG_LVL4,
 								(SimTime() - pkt_ts) * pow(10,6),
-								pkt_ts);
-
-							// Deletion handled in PrepareNewTransmission (node_packet_methods.h)
-							//buffer.DelFirstPacket();
+								buffer.m_queue[i].packet_id, pkt_ts);
 
 						}
+
+						// The attempt is resolved: remove exactly its packets from the buffer
+						if (num_packets_in_flight != limited_num_packets_aggregated) {
+							LOGS(node_params.save_node_logs,node_logger.file,
+								"%.15f;N%d;S%d;%s;%s WARNING: %d packet(s) ACKed but %d in flight\n",
+								SimTime(), node_params.node_id, node_state, LOG_E14, LOG_LVL2,
+								limited_num_packets_aggregated, num_packets_in_flight);
+						}
+						AckPacketsInFlight();
 
 						LOGS(node_params.save_node_logs,node_logger.file,
 							"%.15f;N%d;S%d;%s;%s Handling contention window\n",
@@ -2678,6 +2740,8 @@ void Node :: InportSomeNodeFinishTX(Notification &notification){
 									node_params.frame_length, bits_ofdm_sym);
 							}
 						}
+						// Packets dropped from this A-MPDU stay queued for the next attempt
+						num_packets_in_flight = limited_num_packets_aggregated;
 
 						LOGS(node_params.save_node_logs,node_logger.file,
 							"%.15f;N%d;S%d;%s;%s Transmitting DATA (N_agg = %d) in %d channels using modulation %d (%.0f bits per OFDM symbol ---> %.2f Mbps) \n",
