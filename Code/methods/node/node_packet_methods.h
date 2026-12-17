@@ -731,7 +731,7 @@ void Node :: PrepareNewTransmission() {
 	// IEEE 802.11-2020 §10.22.2.2 — their A-MPDU size is already bounded by
 	// IEEE_AX_MAX_PPDU_DURATION (applied above), which is the correct behaviour.
 	if (node_params.backoff_type == BACKOFF_EDCA) {
-		double edca_txop_limit = ComputeTxopLimit(current_traffic_type);
+		double edca_txop_limit = ComputeTxopLimit(current_traffic_type, node_params.edca_param_set);
 		if (edca_txop_limit > 0.0) {
 			while (limited_num_packets_aggregated > 1 && data_duration > edca_txop_limit) {
 				--limited_num_packets_aggregated;
@@ -1387,6 +1387,7 @@ void Node :: MyTxFinished(trigger_t &){
 					++node_stats.num_delay_measurements;
 					double _pkt_ts = buffer.GetPacketAt(_i).timestamp_generated;
 					node_stats.sum_delays = node_stats.sum_delays + (SimTime() - _pkt_ts);
+					delay_rec.Add(_pkt_ts, SimTime() - _pkt_ts, node_params.simulation_code, node_params.node_code);
 					if (_pkt_ts > (node_params.simulation_time_komondor - node_stats.last_measurements_window)) {
 						++node_stats.last_data_frames_acked;
 						++node_stats.last_num_delay_measurements;
@@ -1403,7 +1404,7 @@ void Node :: MyTxFinished(trigger_t &){
 					node_params.cw_adaptation, RESET_CW, &ca_state.deterministic_bo_active,
 					&ca_state.current_cw_min, &ca_state.current_cw_max, &ca_state.cw_stage_current,
 					node_params.cw_min_default, node_params.cw_max_default, node_params.cw_stage_max,
-					distance_to_token, node_params.backoff_type, current_traffic_type);
+					distance_to_token, node_params.backoff_type, current_traffic_type, node_params.edca_param_set);
 				LOGS(node_params.save_node_logs, node_logger.file,
 					"%.15f;N%d;S%d;%s;%s DATA %d tx done. ACK suppressed, assuming delivery success.\n",
 					SimTime(), node_params.node_id, node_state, LOG_G00, LOG_LVL2, notification.packet_id);
@@ -1709,7 +1710,7 @@ void Node :: NpcaSwitchComplete(trigger_t &) {
 	time_to_trigger = SimTime() + npca_timer_duration;
 	trigger_npca_timer.Set(FixTimeOffset(time_to_trigger, 13, 12));
 	{
-		int _cw_base = (1 << npca_init_qsrc) * (GetAcCwMin(current_traffic_type) + 1) - 1;
+		int _cw_base = (1 << npca_init_qsrc) * (GetAcCwMin(current_traffic_type, node_params.edca_param_set) + 1) - 1;
 		npca_cw = _cw_base;
 		int _bo = (int)(((double)rand() / (double)RAND_MAX) * (double)_cw_base);
 		time_to_trigger = SimTime() + (double)_bo * SLOT_TIME;
@@ -2201,7 +2202,7 @@ void Node :: ProceedAfterIcr() {
 					mapc_peer_rank_gap_exceeded = TRUE; // denied outright, no overhead paid
 				}
 			}
-			double _own_txop_limit = ComputeTxopLimit(current_traffic_type);
+			double _own_txop_limit = ComputeTxopLimit(current_traffic_type, node_params.edca_param_set);
 			double _ceiling = (_own_txop_limit > 0.0) ? _own_txop_limit : IEEE_AX_MAX_PPDU_DURATION;
 			if (_ceiling > IEEE_AX_MAX_PPDU_DURATION) _ceiling = IEEE_AX_MAX_PPDU_DURATION;
 			// Overhead when sharing (ICF+SIFS+ICR+ACK_A+SIFS+SIFS+MU-RTS+ACK_B+SIFS+SIFS):
@@ -2222,7 +2223,7 @@ void Node :: ProceedAfterIcr() {
 			if (_will_share) {
 				mapc_txop_peer_data_duration = _ceiling - mapc_txop_per_ap_data_duration;
 				if (mapc_txop_peer_data_duration < 0.0) mapc_txop_peer_data_duration = 0.0;
-				double _peer_txop_limit = ComputeTxopLimit(mapc_peer_traffic_type);
+				double _peer_txop_limit = ComputeTxopLimit(mapc_peer_traffic_type, node_params.edca_param_set);	// peer is an AP like us: same parameter set
 				if (_peer_txop_limit > 0.0 && mapc_txop_peer_data_duration > _peer_txop_limit)
 					mapc_txop_peer_data_duration = _peer_txop_limit;
 			}

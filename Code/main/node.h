@@ -72,6 +72,7 @@
 #include "../structures/spatial_reuse_state.h"
 #include "../structures/channel_access_state.h"
 #include "../structures/node_statistics.h"
+#include "../structures/delay_recorder.h"
 #include "../structures/node_parameters.h"
 #include "../structures/packet_exchange_sequence.h"
 #include "../methods/mac/channel_access/channel_access_methods.h"
@@ -268,6 +269,7 @@ component Node : public TypeII{
 	// Statistics (accessible when simulation finished through Komondor simulation class)
 	public:
 
+		DelayRecorder delay_rec;	///> Per-packet delay distribution (histogram + optional trace), see structures/delay_recorder.h
 		NodeStatistics node_stats;	///> All per-node statistics and measurement state (see structures/node_statistics.h)
 
 		// Store the simulation performance
@@ -620,6 +622,10 @@ void Node :: Stop(){
 	if (node_params.print_node_logs) PrintOrWriteNodeStatistics(PRINT_LOG);
 	if (node_params.save_node_logs) PrintOrWriteNodeStatistics(WRITE_LOG);
 
+	// Delay distribution outputs (no-op unless --delay-hist / --delay-trace given)
+	delay_rec.WriteHistRow(node_params.simulation_code, node_params.node_code, node_params.node_id, current_traffic_type);
+	delay_rec.CloseTrace();
+
 	// Close node logs file
 	if(node_params.save_node_logs) fclose(node_logger.file);
 
@@ -777,6 +783,7 @@ void Node :: InitializeVariables() {
 	node_stats.num_delay_measurements = 0;
 	node_stats.sum_delays = 0;
 	node_stats.average_delay = -1;
+	delay_rec.Reset();
 	node_stats.num_packets_generated = 0;
 	node_stats.num_packets_dropped = 0;
 
@@ -933,7 +940,7 @@ void Node :: InitializeVariables() {
 	// For all other modes: use the node-level defaults from the input CSV.
 	if (node_params.backoff_type == BACKOFF_EDCA) {
 		ca_state.current_cw_min = 0;
-		ca_state.current_cw_max = GetAcCwMin(current_traffic_type);
+		ca_state.current_cw_max = GetAcCwMin(current_traffic_type, node_params.edca_param_set);
 	} else {
 		ca_state.current_cw_min = node_params.cw_min_default;
 		ca_state.current_cw_max = node_params.cw_max_default;

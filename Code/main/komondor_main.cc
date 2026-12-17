@@ -210,6 +210,7 @@ void Komondor :: Setup(double sim_time_console, int save_node_logs_console,
 	nodes_input_filename = nodes_input_filename_console;
 	mapc_input_filename = mapc_input_filename_console;
 	agents_input_filename = agents_input_filename_console;
+	simulation_code = simulation_code_console;
 	seed = seed_console;
 	Seed = seed_console;
 	srand(seed_console);
@@ -550,6 +551,9 @@ int main(int argc, char *argv[]){
         {"logs-node", 	required_argument, 0, 'l'},
         {"save-node", 	required_argument, 0, 'S'},
 		{"save-agent", 	required_argument, 0, 'A'},
+		{"delay-hist", 	required_argument, 0, 'H'},	// per-node delay histogram CSV (structures/delay_recorder.h)
+		{"delay-trace", 	required_argument, 0, 'T'},	// dir for per-node per-packet delay traces
+		{"edca", 		required_argument, 0, 'E'},	// EDCA parameter profile (edca_methods.h)
         
         // Help
         {"help",      no_argument,       0, 'h'},
@@ -562,7 +566,7 @@ int main(int argc, char *argv[]){
     int opt;
     int option_index = 0;
 
-    while ((opt = getopt_long(argc, argv, "n:t:s:c:o:a:m:L:l:S:A:h", long_options, &option_index)) != -1) {
+    while ((opt = getopt_long(argc, argv, "n:t:s:c:o:a:m:L:l:S:A:H:T:E:h", long_options, &option_index)) != -1) {
         switch (opt) {
             case 'n': nodes_input_filename = optarg; break;
             case 't': sim_time = atof(optarg); break;
@@ -585,6 +589,9 @@ int main(int argc, char *argv[]){
             case 'l': print_node_logs = atoi(optarg); break;
             case 'S': save_node_logs = atoi(optarg); break;
 			case 'A': save_agent_logs = atoi(optarg); break;
+			case 'H': g_delay_hist_file = optarg; break;
+			case 'T': g_delay_trace_dir = optarg; break;
+			case 'E': EdcaLoadProfile(optarg); break;
 
             case 'h':
             default:
@@ -604,6 +611,9 @@ int main(int argc, char *argv[]){
 				printf("  --agents <file>  : Input agents file (Enables Agents)\n");
 				printf("  --save-agent <int>     : Random seed (Default: 0)\n");
                 printf("  --mapc <file>    : Input MAPC file (Enables MAPC)\n");
+				printf("  --delay-hist <file>   : Write per-node delay histograms (CSV, overwritten)\n");
+				printf("  --delay-trace <dir>   : Write per-node per-packet delay traces into <dir>\n");
+				printf("  --edca <file>         : EDCA parameter profile (set;ac;aifsn;cw_min;cw_max;txop_us)\n");
 				printf("\n");
                 exit(0);
         }
@@ -616,6 +626,17 @@ int main(int argc, char *argv[]){
         printf("ERROR: You must provide a nodes file using --nodes or -n\n");
         exit(-1);
     }
+
+	EdcaPrintTable();
+
+	// Delay histogram CSV: truncate and write the header (rows appended by each node at Stop())
+	if (!g_delay_hist_file.empty()) {
+		FILE *fh = fopen(g_delay_hist_file.c_str(), "w");
+		if (fh == NULL) { printf("ERROR: cannot create %s\n", g_delay_hist_file.c_str()); exit(-1); }
+		fprintf(fh, "sim_code;node_code;node_id;traffic_type;n;sum_s;max_s;hist_min_s=%g;bins_per_decade=%d;num_bins=%d (bin0=underflow, last=overflow)\n",
+			DELAY_HIST_MIN_S, DELAY_HIST_BINS_PER_DECADE, DELAY_HIST_NUM_BINS);
+		fclose(fh);
+	}
     
 	// Create output directory if not exists
 	struct stat st = {0};

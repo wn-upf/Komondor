@@ -1,0 +1,15 @@
+# IEEE 802.11 default EDCA Parameter Set (IEEE 802.11-2020, Table 9-155) used by every node,
+# APs included: a common simplification (the AP does not get its own, more aggressive, values).
+# CW values in slots: backoff drawn from [0, CW]; after a failure CW -> 2(CW+1)-1, up to CWmax.
+# AI rows: not defined by the standard (simulation-only AC); set equal to BE here.
+set;ac;aifsn;cw_min;cw_max;txop_us
+STA;VO;2;3;7;2080
+STA;VI;2;7;15;4096
+STA;BE;3;15;1023;0
+STA;BK;7;15;1023;0
+STA;AI;3;15;1023;0
+AP;VO;2;3;7;2080
+AP;VI;2;7;15;4096
+AP;BE;3;15;1023;0
+AP;BK;7;15;1023;0
+AP;AI;3;15;1023;0

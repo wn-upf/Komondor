@@ -50,22 +50,119 @@
 #include <math.h>
 #include <algorithm>
 #include <stddef.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <ctype.h>
+#include <string>
+
+/* ---------------------------------------------------------------------------
+ * Runtime EDCA parameter table: g_edca[edca_set][AC].
+ *  - edca_set: EDCA_SET_STA (non-AP STA parameters, i.e. the EDCA Parameter Set
+ *    advertised to STAs) or EDCA_SET_AP (the AP's own parameters). Which set a
+ *    node uses is node_params.edca_param_set (node CSV column IX_EDCA_PARAM_SET,
+ *    default by node type).
+ *  - Both sets default to the compile-time macros in list_of_macros.h, so
+ *    behaviour is unchanged unless a profile is loaded with --edca <file>.
+ *  - Profile file: lines "set;ac;aifsn;cw_min;cw_max;txop_us" with set in
+ *    {STA,AP} and ac in {VO,VI,BE,BK,AI}; '#' starts a comment; rows not
+ *    given keep their defaults. CW values are in slots (backoff drawn from
+ *    [0,CW], BEB CW -> 2(CW+1)-1), i.e. the 802.11 CWmin/CWmax values.
+ * ------------------------------------------------------------------------- */
+struct EdcaAcParams {
+    int aifsn;
+    int cw_min;
+    int cw_max;
+    double txop_limit;	///> [s]; 0 = single PPDU per access
+};
+static EdcaAcParams g_edca[EDCA_NUM_SETS][EDCA_NUM_ACS];
+static bool g_edca_initialized = false;
+static std::string g_edca_profile_name = "compile-time defaults (list_of_macros.h)";
+
+static void EdcaInitDefaults() {
+    for (int s = 0; s < EDCA_NUM_SETS; ++s) {
+        g_edca[s][AC_VO].aifsn = AIFSN_VO; g_edca[s][AC_VO].cw_min = CW_MIN_AC_VO; g_edca[s][AC_VO].cw_max = CW_MAX_AC_VO; g_edca[s][AC_VO].txop_limit = TXOP_LIMIT_AC_VO;
+        g_edca[s][AC_VI].aifsn = AIFSN_VI; g_edca[s][AC_VI].cw_min = CW_MIN_AC_VI; g_edca[s][AC_VI].cw_max = CW_MAX_AC_VI; g_edca[s][AC_VI].txop_limit = TXOP_LIMIT_AC_VI;
+        g_edca[s][AC_BE].aifsn = AIFSN_BE; g_edca[s][AC_BE].cw_min = CW_MIN_AC_BE; g_edca[s][AC_BE].cw_max = CW_MAX_AC_BE; g_edca[s][AC_BE].txop_limit = TXOP_LIMIT_AC_BE;
+        g_edca[s][AC_BK].aifsn = AIFSN_BK; g_edca[s][AC_BK].cw_min = CW_MIN_AC_BK; g_edca[s][AC_BK].cw_max = CW_MAX_AC_BK; g_edca[s][AC_BK].txop_limit = TXOP_LIMIT_AC_BK;
+        g_edca[s][AC_AI].aifsn = AIFSN_AI; g_edca[s][AC_AI].cw_min = CW_MIN_AC_AI; g_edca[s][AC_AI].cw_max = CW_MAX_AC_AI; g_edca[s][AC_AI].txop_limit = TXOP_LIMIT_AC_AI;
+    }
+    g_edca_initialized = true;
+}
 
 /**
- * Return AIFS duration [s] for a given EDCA access category.
- * AIFS[AC] = SIFS + AIFSN[AC] * SLOT_TIME
- * @param "traffic_type" [type int]: AC_VO, AC_VI, AC_BE, or AC_BK
+ * Parameters for (AC, set). Unknown AC ids fall back to AC_BK (as the legacy
+ * switch statements did); unknown sets fall back to EDCA_SET_STA.
  */
-double ComputeAIFS(int traffic_type) {
-    int aifsn;
-    switch (traffic_type) {
-        case AC_VO: aifsn = AIFSN_VO; break;
-        case AC_VI: aifsn = AIFSN_VI; break;
-        case AC_BE: aifsn = AIFSN_BE; break;
-        case AC_AI: aifsn = AIFSN_AI; break; // SIMULATION-ONLY, see AC_AI in list_of_macros.h
-        case AC_BK: default: aifsn = AIFSN_BK; break;
+static const EdcaAcParams &EdcaParams(int traffic_type, int edca_set) {
+    if (!g_edca_initialized) EdcaInitDefaults();
+    if (traffic_type < 0 || traffic_type >= EDCA_NUM_ACS) traffic_type = AC_BK;
+    if (edca_set < 0 || edca_set >= EDCA_NUM_SETS) edca_set = EDCA_SET_STA;
+    return g_edca[edca_set][traffic_type];
+}
+
+static int EdcaAcFromName(const char *s) {
+    if (strcmp(s, "VO") == 0) return AC_VO;
+    if (strcmp(s, "VI") == 0) return AC_VI;
+    if (strcmp(s, "BE") == 0) return AC_BE;
+    if (strcmp(s, "BK") == 0) return AC_BK;
+    if (strcmp(s, "AI") == 0) return AC_AI;
+    return -1;
+}
+
+/**
+ * Load an EDCA profile (see format above). Exits on any malformed row, so a
+ * typo can never silently fall back to defaults.
+ */
+static void EdcaLoadProfile(const char *path) {
+    if (!g_edca_initialized) EdcaInitDefaults();
+    FILE *f = fopen(path, "r");
+    if (f == NULL) { printf("ERROR: cannot open EDCA profile %s\n", path); exit(-1); }
+    char line[512]; int line_no = 0, rows = 0;
+    while (fgets(line, sizeof(line), f)) {
+        ++line_no;
+        char *hash = strchr(line, '#'); if (hash) *hash = '\0';
+        char set_s[16], ac_s[16]; int aifsn, cw_min, cw_max; double txop_us;
+        // skip blank lines and the header
+        bool blank = true; for (char *p = line; *p; ++p) if (!isspace((unsigned char)*p)) { blank = false; break; }
+        if (blank || strncmp(line, "set", 3) == 0) continue;
+        if (sscanf(line, " %15[^;];%15[^;];%d;%d;%d;%lf", set_s, ac_s, &aifsn, &cw_min, &cw_max, &txop_us) != 6) {
+            printf("ERROR: EDCA profile %s line %d malformed: %s\n", path, line_no, line); exit(-1);
+        }
+        int set = (strcmp(set_s, "STA") == 0) ? EDCA_SET_STA : (strcmp(set_s, "AP") == 0) ? EDCA_SET_AP : -1;
+        int ac = EdcaAcFromName(ac_s);
+        if (set < 0 || ac < 0 || aifsn < 1 || cw_min < 0 || cw_max < cw_min || txop_us < 0) {
+            printf("ERROR: EDCA profile %s line %d invalid values: %s\n", path, line_no, line); exit(-1);
+        }
+        g_edca[set][ac].aifsn = aifsn; g_edca[set][ac].cw_min = cw_min; g_edca[set][ac].cw_max = cw_max;
+        g_edca[set][ac].txop_limit = txop_us * MICRO_VALUE;
+        ++rows;
     }
-    return SIFS + aifsn * SLOT_TIME;
+    fclose(f);
+    char rows_txt[32]; snprintf(rows_txt, sizeof(rows_txt), " (%d rows)", rows);
+    g_edca_profile_name = std::string(path) + rows_txt;
+}
+
+static void EdcaPrintTable() {
+    if (!g_edca_initialized) EdcaInitDefaults();
+    const char *ac_names[EDCA_NUM_ACS] = {"VO", "VI", "BE", "BK", "AI"};
+    const int order[EDCA_NUM_ACS] = {AC_VO, AC_VI, AC_AI, AC_BE, AC_BK};
+    printf("  - EDCA parameters: %s\n", g_edca_profile_name.c_str());
+    for (int s = 0; s < EDCA_NUM_SETS; ++s) {
+        for (int k = 0; k < EDCA_NUM_ACS; ++k) {
+            int ac = order[k];
+            printf("    · %-3s %s: AIFSN=%d CWmin=%d CWmax=%d TXOP=%.0f us\n", s == EDCA_SET_STA ? "STA" : "AP",
+                ac_names[ac], g_edca[s][ac].aifsn, g_edca[s][ac].cw_min, g_edca[s][ac].cw_max, g_edca[s][ac].txop_limit / MICRO_VALUE);
+        }
+    }
+}
+
+/**
+ * Return AIFS duration [s] for a given EDCA access category and parameter set.
+ * AIFS[AC] = SIFS + AIFSN[AC] * SLOT_TIME
+ */
+double ComputeAIFS(int traffic_type, int edca_set) {
+    return SIFS + EdcaParams(traffic_type, edca_set).aifsn * SLOT_TIME;
 }
 
 /**
@@ -76,42 +173,24 @@ double ComputeAIFS(int traffic_type) {
  * A positive return value additionally caps the A-MPDU data duration to that limit.
  * @param "traffic_type" [type int]: AC_VO, AC_VI, AC_BE, or AC_BK
  */
-double ComputeTxopLimit(int traffic_type) {
-    switch (traffic_type) {
-        case AC_VO: return TXOP_LIMIT_AC_VO;
-        case AC_VI: return TXOP_LIMIT_AC_VI;
-        case AC_BE: return TXOP_LIMIT_AC_BE;
-        case AC_AI: return TXOP_LIMIT_AC_AI; // SIMULATION-ONLY, see AC_AI in list_of_macros.h
-        case AC_BK: default: return TXOP_LIMIT_AC_BK;
-    }
+double ComputeTxopLimit(int traffic_type, int edca_set) {
+    return EdcaParams(traffic_type, edca_set).txop_limit;
 }
 
 /**
  * Return the per-AC standard CW_min [slots].
  * This is the floor used when resetting after a successful transmission.
  */
-static int GetAcCwMin(int traffic_type) {
-    switch (traffic_type) {
-        case AC_VO: return CW_MIN_AC_VO;
-        case AC_VI: return CW_MIN_AC_VI;
-        case AC_BE: return CW_MIN_AC_BE;
-        case AC_AI: return CW_MIN_AC_AI; // SIMULATION-ONLY, see AC_AI in list_of_macros.h
-        case AC_BK: default: return CW_MIN_AC_BK;
-    }
+static int GetAcCwMin(int traffic_type, int edca_set) {
+    return EdcaParams(traffic_type, edca_set).cw_min;
 }
 
 /**
  * Return the per-AC standard CW_max [slots].
  * This is the ceiling for the BEB doubling sequence.
  */
-static int GetAcCwMax(int traffic_type) {
-    switch (traffic_type) {
-        case AC_VO: return CW_MAX_AC_VO;
-        case AC_VI: return CW_MAX_AC_VI;
-        case AC_BE: return CW_MAX_AC_BE;
-        case AC_AI: return CW_MAX_AC_AI; // SIMULATION-ONLY, see AC_AI in list_of_macros.h
-        case AC_BK: default: return CW_MAX_AC_BK;
-    }
+static int GetAcCwMax(int traffic_type, int edca_set) {
+    return EdcaParams(traffic_type, edca_set).cw_max;
 }
 
 /**
@@ -140,10 +219,10 @@ static int GetAcPriorityRank(int traffic_type) {
  * INCREASE_CW (collision):  CW = min((CW+1)*2 - 1, CW_max[AC])
  * RESET_CW    (success):    CW = CW_min[AC]
  */
-static void HandleBackoffEDCA(int increase_or_reset, int traffic_type,
+static void HandleBackoffEDCA(int increase_or_reset, int traffic_type, int edca_set,
         int *cw_stage_current, int *current_cw_min, int *current_cw_max) {
-    int cw_max_ac = GetAcCwMax(traffic_type);
-    int cw_min_ac = GetAcCwMin(traffic_type);
+    int cw_max_ac = GetAcCwMax(traffic_type, edca_set);
+    int cw_min_ac = GetAcCwMin(traffic_type, edca_set);
     switch (increase_or_reset) {
         case INCREASE_CW:
             if (*current_cw_max < cw_max_ac) {

@@ -1,0 +1,18 @@
+# IEEE 802.11 default EDCA parameters for OFDM-based PHYs (aCWmin = 15, aCWmax = 1023).
+#  STA rows: default EDCA Parameter Set advertised to non-AP STAs (IEEE 802.11-2020, Table 9-155).
+#  AP rows:  AP's own default parameters (dot11QAPEDCATable): lower AIFSN for VO/VI, CWmax 63 for BE.
+#  TXOP:     2.080 ms (VO) and 4.096 ms (VI); 0 = one PPDU per channel access (BE, BK).
+#            Komondor uses the TXOP limit only to cap the A-MPDU duration.
+#  AI rows:  not defined by the standard (simulation-only AC); set equal to BE here.
+# CW values in slots: backoff drawn from [0, CW]; after a failure CW -> 2(CW+1)-1, up to CWmax.
+set;ac;aifsn;cw_min;cw_max;txop_us
+STA;VO;2;3;7;2080
+STA;VI;2;7;15;4096
+STA;BE;3;15;1023;0
+STA;BK;7;15;1023;0
+STA;AI;3;15;1023;0
+AP;VO;1;3;7;2080
+AP;VI;1;7;15;4096
+AP;BE;3;15;63;0
+AP;BK;7;15;1023;0
+AP;AI;3;15;63;0

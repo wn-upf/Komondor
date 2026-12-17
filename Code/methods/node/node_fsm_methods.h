@@ -1594,7 +1594,7 @@ void Node :: InportSomeNodeStartTX(Notification &notification){
 					// Update the CW parameters
 					HandleContentionWindow(
 						node_params.cw_adaptation, -1, &ca_state.deterministic_bo_active, &ca_state.current_cw_min, &ca_state.current_cw_max, &ca_state.cw_stage_current,
-						node_params.cw_min_default, node_params.cw_max_default, node_params.cw_stage_max, distance_to_token, node_params.backoff_type, current_traffic_type);
+						node_params.cw_min_default, node_params.cw_max_default, node_params.cw_stage_max, distance_to_token, node_params.backoff_type, current_traffic_type, node_params.edca_param_set);
 					LOGS(node_params.save_node_logs,node_logger.file,
 						"%.15f;N%d;S%d;%s;%s Updated CW parameters (token-based BO) = [%d-%d]\n",
 						SimTime(), node_params.node_id, node_state, LOG_E18, LOG_LVL5, ca_state.current_cw_min, ca_state.current_cw_max);
@@ -1908,7 +1908,10 @@ void Node :: HandleFinishTX_StateSensing(const Notification &notification){
 				// Sergio on 26/09/2017. EIFS vs NAV.
 				// - To identify if previous packet lost to trigger the EIFS
 				// - If not, just resume the backoff
-				time_to_trigger = SimTime() + DIFS;
+				// EDCA: resume after AIFS[AC] (was DIFS for every AC, which removed AIFSN
+				// differentiation whenever a node deferred to another transmission).
+				time_to_trigger = SimTime() + ((node_params.backoff_type == BACKOFF_EDCA)
+					? ComputeAIFS(current_traffic_type, node_params.edca_param_set) : DIFS);
 				// time_to_trigger = SimTime() + SIFS + notification.tx_info.cts_duration + DIFS;
 				trigger_start_backoff.Set(FixTimeOffset(time_to_trigger,13,12));
 				LOGS(node_params.save_node_logs,node_logger.file, "%.15f;N%d;S%d;%s;%s BO will be resumed after DIFS at %.12f.\n",
@@ -2098,7 +2101,7 @@ void Node :: InportSomeNodeFinishTX(Notification &notification){
 			// Update the CW parameters
 			HandleContentionWindow(
 				node_params.cw_adaptation, -1, &ca_state.deterministic_bo_active, &ca_state.current_cw_min, &ca_state.current_cw_max, &ca_state.cw_stage_current,
-				node_params.cw_min_default, node_params.cw_max_default, node_params.cw_stage_max, distance_to_token, node_params.backoff_type, current_traffic_type);
+				node_params.cw_min_default, node_params.cw_max_default, node_params.cw_stage_max, distance_to_token, node_params.backoff_type, current_traffic_type, node_params.edca_param_set);
 			LOGS(node_params.save_node_logs,node_logger.file,
 				"%.15f;N%d;S%d;%s;%s Updated CW parameters (token-based BO) = [%d-%d]\n",
 				SimTime(), node_params.node_id, node_state, LOG_E18, LOG_LVL5, ca_state.current_cw_min, ca_state.current_cw_max);
@@ -2269,6 +2272,7 @@ void Node :: InportSomeNodeFinishTX(Notification &notification){
 							// Use GetPacketAt(i) so each aggregated frame gets its own timestamp
 							double pkt_ts = buffer.GetPacketAt(i).timestamp_generated;
 							node_stats.sum_delays = node_stats.sum_delays + (SimTime() - pkt_ts);
+							delay_rec.Add(pkt_ts, SimTime() - pkt_ts, node_params.simulation_code, node_params.node_code);
 
 							if (pkt_ts > (node_params.simulation_time_komondor - node_stats.last_measurements_window)) {
 								++node_stats.last_data_frames_acked;
@@ -2306,7 +2310,7 @@ void Node :: InportSomeNodeFinishTX(Notification &notification){
 						// - Transmission succeeded ---> reset CW if binary exponential backoff is implemented
 						HandleContentionWindow(
 							node_params.cw_adaptation, RESET_CW, &ca_state.deterministic_bo_active, &ca_state.current_cw_min, &ca_state.current_cw_max,
-							&ca_state.cw_stage_current, node_params.cw_min_default, node_params.cw_max_default, node_params.cw_stage_max, distance_to_token, node_params.backoff_type, current_traffic_type);
+							&ca_state.cw_stage_current, node_params.cw_min_default, node_params.cw_max_default, node_params.cw_stage_max, distance_to_token, node_params.backoff_type, current_traffic_type, node_params.edca_param_set);
 
 						LOGS(node_params.save_node_logs,node_logger.file,
 							"%.15f;N%d;S%d;%s;%s To CW = [%d-%d], b = %d, m = %d\n",

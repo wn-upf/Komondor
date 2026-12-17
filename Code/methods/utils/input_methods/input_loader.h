@@ -399,6 +399,18 @@ void Komondor::GenerateNodesByReadingInputFile(const char *nodes_filename) {
                 (npca_qsrc_char != NULL) ? atoi(npca_qsrc_char) : NPCA_INIT_QSRC_DEFAULT;
             free(tmp_nodes);
 
+            // EDCA parameter set: optional column. Absent = by node type (AP -> AP set,
+            // STA -> STA set). Set it to 0 for AP-type nodes that emulate an uplink STA.
+            tmp_nodes = strdup(line_nodes);
+            const char* edca_set_char = GetField(tmp_nodes, IX_EDCA_PARAM_SET);
+            node_container[node_ix].node_params.edca_param_set = (edca_set_char != NULL) ? atoi(edca_set_char)
+                : ((node_type == NODE_TYPE_AP) ? EDCA_SET_AP : EDCA_SET_STA);
+            if (node_container[node_ix].node_params.edca_param_set != EDCA_SET_STA && node_container[node_ix].node_params.edca_param_set != EDCA_SET_AP) {
+                printf("ERROR: node %s has invalid edca_param_set %d\n", node_container[node_ix].node_params.node_code.c_str(), node_container[node_ix].node_params.edca_param_set);
+                exit(-1);
+            }
+            free(tmp_nodes);
+
             // Retransmissions: optional column (max_retries). 0/absent = a frame is
             // dropped permanently on its first failure.
             tmp_nodes = strdup(line_nodes);

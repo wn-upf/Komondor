@@ -308,6 +308,12 @@
 #define AC_BK		3		///> Traffic type (Access Category) = Background (BK)
 // New AC_AI added (not an 802.11 standard AC)
 #define AC_AI		4		///> Traffic type (Access Category) = AI/LLM traffic (SIMULATION-ONLY, see above)
+#define EDCA_NUM_ACS	5		///> Number of AC ids (VO, VI, BE, BK, AI)
+
+// EDCA parameter sets (runtime table in edca_methods.h, profile via --edca <file>)
+#define EDCA_SET_STA	0		///> Non-AP STA parameters (EDCA Parameter Set advertised by the AP)
+#define EDCA_SET_AP		1		///> AP's own EDCA parameters
+#define EDCA_NUM_SETS	2
 
 // Channel access
 // - https://howiwifi.com/2020/06/30/wireless-contention-mechanisms/
@@ -520,6 +526,7 @@
 #define IX_NPCA_SWITCHING_DELAY		41		///> Optional: npca_switching_delay_us
 #define IX_NPCA_SWITCH_BACK_DELAY	42		///> Optional: npca_switch_back_delay_us
 #define IX_NPCA_INIT_QSRC		43		///> Optional: npca_init_qsrc
+#define IX_EDCA_PARAM_SET		44		///> Optional node CSV column: EDCA parameter set (0 = STA, 1 = AP); absent = by node type (AP -> 1, STA -> 0)
 #define IX_MAX_RETRIES			45		///> Optional node CSV column: max_retries (0 = no retransmissions, legacy/default behavior)
 #define DEFAULT_MAX_RETRIES		0		///> Default when the column is absent: no retransmissions (a lost frame is dropped permanently on first failure, same as before this feature existed)
 

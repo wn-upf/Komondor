@@ -200,7 +200,7 @@ int HandleBackoff(int pause_or_resume, double **channel_power, int primary_chann
 */
 void HandleContentionWindow(int cw_adaptation, int increase_or_reset, int *deterministic_bo_active, int *current_cw_min,
 		int *current_cw_max, int *cw_stage_current, int cw_min_default, int cw_max_default, int cw_stage_max,
-		int distance_to_token, int backoff_type, int traffic_type) {
+		int distance_to_token, int backoff_type, int traffic_type, int edca_set) {
 
 	switch (backoff_type) {
 
@@ -213,7 +213,7 @@ void HandleContentionWindow(int cw_adaptation, int increase_or_reset, int *deter
 		// EDCA: per-AC BEB — doubles CW on collision, resets to CW_min[AC] on success.
 		// Ignores cw_adaptation: BEB is mandatory per IEEE 802.11-2020 §10.22.2.4.
 		case BACKOFF_EDCA:
-			HandleBackoffEDCA(increase_or_reset, traffic_type,
+			HandleBackoffEDCA(increase_or_reset, traffic_type, edca_set,
 				cw_stage_current, current_cw_min, current_cw_max);
 			break;
 

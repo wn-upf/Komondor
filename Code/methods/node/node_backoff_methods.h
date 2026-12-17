@@ -64,7 +64,7 @@ void Node :: AbortInitialTransmission(){
  */
 void Node :: ScheduleBackoffAfterDIFS() {
 	double ifs = (node_params.backoff_type == BACKOFF_EDCA)
-	             ? ComputeAIFS(current_traffic_type)
+	             ? ComputeAIFS(current_traffic_type, node_params.edca_param_set)
 	             : DIFS;
 	double time_to_trigger = SimTime() + ifs;
 	trigger_start_backoff.Set(FixTimeOffset(time_to_trigger, 13, 12));

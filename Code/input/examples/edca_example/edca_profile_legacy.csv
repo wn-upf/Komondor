@@ -1,0 +1,14 @@
+# Komondor's compile-time EDCA values (list_of_macros.h), i.e. what is used when no --edca
+# profile is given. Same values for APs and STAs. NOT the IEEE 802.11 defaults.
+# Loading this file gives the same results as running without --edca.
+set;ac;aifsn;cw_min;cw_max;txop_us
+STA;VO;2;4;16;1504
+STA;VI;2;16;32;3008
+STA;BE;5;32;1024;0
+STA;BK;7;32;1024;0
+STA;AI;4;8;64;0
+AP;VO;2;4;16;1504
+AP;VI;2;16;32;3008
+AP;BE;5;32;1024;0
+AP;BK;7;32;1024;0
+AP;AI;4;8;64;0

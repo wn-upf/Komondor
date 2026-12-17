@@ -300,6 +300,11 @@ void Node :: PrintOrWriteNodeStatistics(int write_or_print){
 				// Delay
 				printf("%s Average delay from %d measurements = %f s (%.2f ms)\n", LOG_LVL2,
 					node_stats.num_delay_measurements, node_stats.average_delay, node_stats.average_delay * 1000);
+				if (delay_rec.n > 0) {
+					printf("%s Delay percentiles (ms): P50 = %.3f, P90 = %.3f, P95 = %.3f, P99 = %.3f, P99.9 = %.3f, max = %.3f\n", LOG_LVL2,
+						delay_rec.Percentile(0.50) * 1000, delay_rec.Percentile(0.90) * 1000, delay_rec.Percentile(0.95) * 1000,
+						delay_rec.Percentile(0.99) * 1000, delay_rec.Percentile(0.999) * 1000, delay_rec.max * 1000);
+				}
 				// Rho
 				printf("%s Average rho = %f (%.2f %%)\n", LOG_LVL2,
 					node_stats.average_rho, node_stats.average_rho * 100);

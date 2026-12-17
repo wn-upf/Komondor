@@ -39,7 +39,7 @@ The project is structured as follows:
 | Enhanced Spatial Reuse (SR) | 802.11ax | BSS-color-based OBSS/PD threshold adaptation; SRG and non-SRG variants |
 | Multi-AP Coordination (MAPC) | 802.11bn | Co-TDMA, Co-SR (power adaptation), Co-BF (Zero-Forcing beamforming); up to 8 groups per WLAN |
 | Per-TXOP ULA Beamforming | 802.11ax/bn | Uniform Linear Array null-steering; ZF precoding for Co-BF, Gram-Schmidt projection for standalone BF |
-| Full EDCA | 802.11e/ax | Per-AC AIFSN, contention-window bounds, binary exponential backoff, TXOP limits |
+| Full EDCA | 802.11e/ax | Per-AC AIFSN, contention-window bounds, binary exponential backoff, TXOP limits; separate STA and AP parameter sets, loadable profiles (`--edca`) |
 | Dynamic Subband Operation (DSO) | 802.11bn | Post-backoff redirect of DATA to a secondary subband via ICF/ICR exchange |
 | Non-Primary Channel Access (NPCA) | 802.11bn | Opportunistic secondary-subband access while the primary channel is busy |
 | Per-STA Bandwidth Adaptation | 802.11ax | AP caps TX channel range to each STA's declared capabilities |
@@ -123,6 +123,14 @@ Optional modes:
 
 `--mapc <file> (-m)`: Enables Multi-AP Coordination (MAPC) features using the specified input file.
 
+`--edca <file> (-E)`: Loads an EDCA parameter profile (AIFSN, CWmin, CWmax and TXOP limit per access category, for the STA and AP parameter sets). Without it, the compile-time values in `list_of_macros.h` are used. See [EDCA simulation](#edca-simulation).
+
+Delay outputs:
+
+`--delay-hist <file> (-H)`: Writes a per-node histogram of packet delays (generation to ACK) to a CSV file (overwritten).
+
+`--delay-trace <dir> (-T)`: Writes one CSV per transmitting node with the delay of every packet into the given folder.
+
 #### 2.2 Input files
 
 Komondor uses input files to define the simulation setup, including participating nodes, their capabilities, and traffic requirements, to name a few examples.
@@ -136,6 +144,8 @@ Types of inputs include:
     * Example of agents input file: [```agents_egreedy.csv```](Code/input/examples/mab_example/agents_egreedy.csv)
 * MAPC configuration: define the parameters used for which Multi-Access Point Coordination (MAPC) is enabled.
     * Example of MAPC input file: [`mapc_cotdma_example.csv`](Code/input/examples/mapc_example/mapc_cotdma_example.csv)
+* EDCA profile (optional): AIFSN, CWmin, CWmax and TXOP limit for each access category and parameter set (STA, AP).
+    * Example of EDCA profile: [`edca_profile_ieee80211.csv`](Code/input/examples/edca_example/edca_profile_ieee80211.csv)
 
 
 #### 2.3 Output 
@@ -184,6 +194,39 @@ For ML agent configuration details see [README_agents.md](README_agents.md).
 ./komondor_main \
     --nodes ../input/examples/mapc_example/input_nodes_mapc_example.csv \
     --mapc  ../input/examples/mapc_example/mapc_cotdma_example.csv \
+    --time 10.0 --seed 1
+```
+
+##### EDCA simulation
+
+EDCA is configured per node in the nodes input file, and per simulation with an optional EDCA profile:
+
+| Nodes file column | Name | Meaning |
+| :--- | :--- | :--- |
+| 22 | `backoff_type` | `1` = EDCA, `0` = DCF (DCF uses `cw_min`/`cw_max`, columns 24-25) |
+| 36 | `traffic_type` | Access category: `0` VO, `1` VI, `2` BE, `3` BK, `4` AI (simulation-only). Default: BE |
+| 44 | `edca_param_set` | Parameter set: `0` STA set, `1` AP set. Empty: by node type (AP → AP set, STA → STA set) |
+
+The EDCA profile (`--edca <file>`) gives the parameters of each (set, access category) pair; rows that are not listed keep their default values:
+
+```
+set;ac;aifsn;cw_min;cw_max;txop_us
+STA;BE;3;15;1023;0
+AP;VO;1;3;7;2080
+```
+
+* `set`: `STA` or `AP`; `ac`: `VO`, `VI`, `BE`, `BK` or `AI`; `#` starts a comment.
+* CW values are in slots, as in IEEE 802.11: the backoff is drawn from [0, CW], and CW becomes 2(CW+1)-1 after a failure, up to CWmax.
+* `txop_us` is the TXOP limit in microseconds (0 = one PPDU per channel access). Komondor uses it to cap the A-MPDU duration.
+* A malformed row or an invalid value stops the simulation with an error.
+* Without `--edca`, both sets use the compile-time values in `list_of_macros.h`, which are **not** the IEEE 802.11 defaults. The parameters in use are printed at the start of every simulation.
+
+Ready-made profiles are available in [`edca_example`](Code/input/examples/edca_example): IEEE 802.11-2020 defaults with separate STA and AP sets (`edca_profile_ieee80211.csv`), the STA set for all nodes (`edca_profile_ieee80211_same_ap_sta.csv`), and the compile-time values (`edca_profile_legacy.csv`). See its [README](Code/input/examples/edca_example/README.md) for the scenarios.
+
+```bash
+./komondor_main \
+    --nodes ../input/examples/edca_example/input_nodes_edca_2_ac_differentiation.csv \
+    --edca  ../input/examples/edca_example/edca_profile_ieee80211.csv \
     --time 10.0 --seed 1
 ```
 
