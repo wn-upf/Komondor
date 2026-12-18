@@ -477,7 +477,8 @@ void Node :: PrintOrWriteNodeStatistics(int write_or_print){
 						if (node_stats.num_tf_tx > 0)
 							printf("%s  TF sent (Co-BF/SR): %d\n", LOG_LVL3, node_stats.num_tf_tx);
 						if (node_stats.num_mu_rts_tx > 0)
-							printf("%s  MU-RTS sent (Co-TDMA): %d\n", LOG_LVL3, node_stats.num_mu_rts_tx);
+							printf("%s  MU-RTS sent (Co-TDMA): %d (answered by CTS: %d, CTS timeouts: %d)\n", LOG_LVL3,
+								node_stats.num_mu_rts_tx, node_stats.num_cts_mapc_rx, node_stats.num_cts_mapc_timeouts);
 						// Phase 2b: a lower-priority peer within COTDMA_PROPORTIONAL_MAX_RANK_GAP
 						// gets a smaller proportional share (counted below as a subset of
 						// "MU-RTS sent", not of "denied"); beyond that gap it's still an
@@ -515,7 +516,8 @@ void Node :: PrintOrWriteNodeStatistics(int write_or_print){
 						if (node_stats.num_tf_rx > 0)
 							printf("%s  TF received (Co-BF/SR): %d\n", LOG_LVL3, node_stats.num_tf_rx);
 						if (node_stats.num_mu_rts_rx > 0)
-							printf("%s  MU-RTS received (Co-TDMA): %d\n", LOG_LVL3, node_stats.num_mu_rts_rx);
+							printf("%s  MU-RTS received (Co-TDMA): %d (CTS sent: %d)\n", LOG_LVL3,
+								node_stats.num_mu_rts_rx, node_stats.num_cts_mapc_tx);
 						int txops_participated = node_stats.num_tf_rx + node_stats.num_mu_rts_rx;
 						if (txops_participated == 0) txops_participated = node_stats.num_icf_rx;
 						if (txops_participated > 0 && node_stats.total_mapc_data_duration_allocated > 0.0)

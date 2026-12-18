@@ -60,6 +60,9 @@ struct NodeStatistics {
 	int    num_icr_tx;                         ///> ICR frames sent (coordinated AP)
 	int    num_tf_rx;                          ///> TF frames received (coordinated AP, Co-BF/Co-SR)
 	int    num_mu_rts_rx;                      ///> MU-RTS frames received (coordinated AP, Co-TDMA)
+	int    num_cts_mapc_tx;                    ///> CTS sent in response to the MU-RTS/TXS (coordinated AP, Co-TDMA)
+	int    num_cts_mapc_rx;                    ///> CTS received in response to the MU-RTS/TXS (coordinator, Co-TDMA)
+	int    num_cts_mapc_timeouts;              ///> MU-RTS/TXS not answered by a CTS (coordinator, Co-TDMA)
 	int    num_mapc_slots_denied_no_data;      ///> Coordinator: Co-TDMA slot skipped -- peer genuinely reported an empty queue in its ICR
 	int    num_mapc_slots_denied_ac_priority;  ///> Coordinator: Co-TDMA slot denied outright -- peer's AC rank gap exceeds COTDMA_PROPORTIONAL_MAX_RANK_GAP (too mismatched to share, zero overhead paid)
 	int    num_mapc_slots_denied_icr_timeout;  ///> Coordinator: Co-TDMA slot skipped -- peer's ICR was lost to channel contention (not an empty queue or an AC denial)

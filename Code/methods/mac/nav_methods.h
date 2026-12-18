@@ -96,14 +96,18 @@ double ComputeNavTime(int node_state, double rts_duration, double cts_duration,
 		}
 
 		case STATE_TX_ICF:{
-			// ICF initiates a MAPC exchange; NAV covers ICF+ICR+DATA+ACK (conservative, same formula as RTS)
+			// Co-TDMA ICF, from its own start: ICF + SIFS + ICR + SIFS + DATA + SIFS + ACK (the
+			// coordinator's slot; the MU-RTS/TXS covers the peer's). Co-BF/Co-SR use ICF + SIFS +
+			// ICR + SIFS + the STATE_TX_TF value instead (PrepareNewTransmission)
 			nav_time = 3 * sifs + rts_duration + cts_duration + data_duration + ack_duration;
 			break;
 		}
 
 		case STATE_TX_TF:{
-			// TF triggers a DATA+ACK exchange
-			nav_time = sifs + data_duration + ack_duration;
+			// Co-BF/Co-SR TF (rts_duration, a short control frame), from its own start:
+			// TF + SIFS + simultaneous DATA (data_duration = agreed duration, both APs)
+			// + sequential ACK phase, one ACK TF + ACK per AP: 2 x (SIFS + ACK TF + SIFS + ACK)
+			nav_time = rts_duration + sifs + data_duration + 2 * (sifs + rts_duration + sifs + ack_duration);
 			break;
 		}
 

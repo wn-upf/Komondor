@@ -130,6 +130,11 @@
 #define STATE_WAIT_ACK_NPCA	33	///> Waiting ACK after NPCA DATA
 #define STATE_TX_NPCA_ICR	34	///> STA transmitting ICR response on NPCA secondary channels
 
+// MAPC Co-TDMA TXOP sharing: CTS answering the MU-RTS/TXS (see PACKET_TYPE_CTS_MAPC)
+#define STATE_TX_CTS_MAPC	35	///> Coordinated AP transmitting the CTS that answers the MU-RTS/TXS
+#define STATE_WAIT_CTS_MAPC	36	///> Coordinator waiting for the CTS that answers its MU-RTS/TXS
+#define STATE_RX_CTS_MAPC	37	///> Coordinator receiving the CTS that answers its MU-RTS/TXS
+
 // Node types
 #define NODE_TYPE_UNKWNOW	-1	///> Unknown (none) node type
 #define NODE_TYPE_AP		0	///> Access Point
@@ -199,6 +204,7 @@
 #define PACKET_TYPE_DSO_ICR		12		///> DSO Initial Control Response: DSO subband only
 #define PACKET_TYPE_NPCA_ICF	13		///> NPCA Initial Control Frame (non-HT/non-HT dup, 6/12/24 Mb/s)
 #define PACKET_TYPE_NPCA_ICR	14		///> NPCA Initial Control Response
+#define PACKET_TYPE_CTS_MAPC	15		///> CTS sent by the coordinated AP in response to the MU-RTS/TXS (Co-TDMA); kept apart from PACKET_TYPE_CTS so that it never enters the RTS/CTS logic
 #define TRANSMISSION_MODE_NPCA	5		///> PacketExchangeSequence mode discriminator for NPCA
 #define TRANSMISSION_MODE_DSO		4		///> PacketExchangeSequence mode discriminator for DSO
 
@@ -448,20 +454,26 @@
 // MODULATION TYPES: https://en.wikipedia.org/wiki/IEEE_802.11ax
 #define MODULATION_FORBIDDEN	-1
 #define MODULATION_NONE			0
-#define MODULATION_BPSK_1_2		1
-#define MODULATION_QPSK_1_2		2
-#define MODULATION_QPSK_3_4		3
-#define MODULATION_16QAM_1_2	4
-#define MODULATION_16QAM_3_4	5
-#define MODULATION_64QAM_2_3	6
-#define MODULATION_64QAM_3_4	7
-#define MODULATION_64QAM_5_6	8
-#define MODULATION_256QAM_3_4	9
-#define MODULATION_256QAM_5_6	10
-#define MODULATION_1024QAM_3_4	11
-#define MODULATION_1024QAM_5_6	12
-#define MODULATION_4096QAM_3_4	13
-#define MODULATION_4096QAM_5_6	14
+// Simulator MCS indices, sorted by rate (Mcs_array in structures/modulations.h is indexed
+// with value - 1). They are NOT the IEEE 802.11bn UHR-MCS numbers, given in brackets.
+#define MODULATION_BPSK_1_2		1	///> [UHR-MCS 0]
+#define MODULATION_QPSK_1_2		2	///> [UHR-MCS 1]
+#define MODULATION_QPSK_2_3		3	///> [UHR-MCS 17]
+#define MODULATION_QPSK_3_4		4	///> [UHR-MCS 2]
+#define MODULATION_16QAM_1_2	5	///> [UHR-MCS 3]
+#define MODULATION_16QAM_2_3	6	///> [UHR-MCS 19]
+#define MODULATION_16QAM_3_4	7	///> [UHR-MCS 4]
+#define MODULATION_16QAM_5_6	8	///> [UHR-MCS 20]
+#define MODULATION_64QAM_2_3	9	///> [UHR-MCS 5]
+#define MODULATION_64QAM_3_4	10	///> [UHR-MCS 6]
+#define MODULATION_64QAM_5_6	11	///> [UHR-MCS 7]
+#define MODULATION_256QAM_2_3	12	///> [UHR-MCS 23]
+#define MODULATION_256QAM_3_4	13	///> [UHR-MCS 8]
+#define MODULATION_256QAM_5_6	14	///> [UHR-MCS 9]
+#define MODULATION_1024QAM_3_4	15	///> [UHR-MCS 10]
+#define MODULATION_1024QAM_5_6	16	///> [UHR-MCS 11]
+#define MODULATION_4096QAM_3_4	17	///> [UHR-MCS 12]
+#define MODULATION_4096QAM_5_6	18	///> [UHR-MCS 13]
 
 // Application parameters
 #define PACKET_BUFFER_SIZE		100		///> Size of the packets buffer
@@ -488,6 +500,7 @@
 #define SIFS 		(16 * MICRO_VALUE)			///> SIFS value
 #define DIFS		(SIFS + (2 * SLOT_TIME))	///> DIFS value
 #define PIFS		(SIFS + SLOT_TIME)			///> PIFS value
+#define RX_PHY_START_DELAY	(25 * MICRO_VALUE)	///> aRxPHYStartDelay (OFDM PHY, 20 MHz): used in the NAV reset after an unanswered ICF or MU-RTS/TXS
 
 #define IEEE_AX_SF_LENGTH				16					///> Service field length [bits]
 #define IEEE_AX_MD_LENGTH				32					///> MPDU delimiter if packet aggregation is used [bits]

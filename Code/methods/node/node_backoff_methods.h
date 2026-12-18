@@ -55,6 +55,14 @@ void Node :: AbortInitialTransmission(){
 	LOGS(node_params.save_node_logs,node_logger.file, "%.15f;N%d;S%d;%s;%s Transmission is NOT possible\n",
 		SimTime(), node_params.node_id, node_state, LOG_F03, LOG_LVL3);
 
+	// Re-schedule the backoff countdown after the appropriate inter-frame space (DIFS or AIFS),
+	// if the primary channel is idle (same check as RestartNode). Otherwise the countdown
+	// resumes when the medium becomes idle again, as for any frozen backoff.
+	if (HandleBackoff(RESUME_TIMER, &channel_power, node_params.current_primary_channel,
+			current_pd, buffer.QueueSize())) {
+		ScheduleBackoffAfterDIFS();
+	}
+
 }
 
 /**
@@ -229,12 +237,15 @@ void Node :: RestartNode(int called_by_time_out){
 	power_rx_interest = 0;
 	max_pw_interference = 0;
 	mapc_time_sharing_round = FALSE;	// a Co-SR time-sharing fallback only lasts one TXOP
+	mapc_sifs_start = FALSE;
 
 	receiving_from_node_id = NODE_ID_NONE;
 	receiving_packet_id = NO_PACKET_ID;
 	// Co-SR: TX power reverts to this node's default once the TXOP ends
 	if (sr_state.mapc_cosr_active && sr_state.current_tx_power_sr != current_tx_power) {
 		sr_state.flag_change_in_tx_power = TRUE;
+		// Restart the MCS used by the STAs
+		for (int n = 0; n < wlan.num_stas; ++n) change_modulation_flag[n] = TRUE;
 	}
 	sr_state.current_tx_power_sr = current_tx_power;
 	sr_state.mapc_cosr_active = 0;
@@ -413,8 +424,11 @@ void Node:: CallSensing(trigger_t &){
  * Handle InportSomeNodeStartTX for STATE_WAIT_ICR (coordinator waiting for ICR)
  */
 void Node :: HandleStartTX_StateWaitIcr(const Notification &notification) {
+	// Only the invited peer's ICR is accepted (another AP may answer a different
+	// coordinator's ICF that overlapped ours, addressing its ICR to us)
 	if (notification.packet_type == PACKET_TYPE_ICR
 			&& notification.destination_id == node_params.node_id
+			&& notification.source_id == mapc_selected_peer_id
 			&& notification.mapc_group_id == wlan.mapc_group_ids[mapc_active_group_idx]) {
 		trigger_CTS_timeout.Cancel();
 		incoming_notification = notification;
@@ -444,6 +458,28 @@ void Node :: HandleStartTX_StateWaitMuRts(const Notification &notification) {
 		LOGS(node_params.save_node_logs, node_logger.file,
 			"%.15f;N%d;S%d;%s;%s Received MU-RTS/TXS from N%d -> STATE_RX_MU_RTS\n",
 			SimTime(), node_params.node_id, STATE_RX_MU_RTS, LOG_D07, LOG_LVL2,
+			notification.source_id);
+	}
+}
+
+/**
+ * Handle InportSomeNodeStartTX for STATE_WAIT_CTS_MAPC (coordinator waiting for the CTS
+ * that answers its MU-RTS/TXS)
+ */
+void Node :: HandleStartTX_StateWaitCtsMapc(const Notification &notification) {
+	if (notification.packet_type == PACKET_TYPE_CTS_MAPC
+			&& notification.destination_id == node_params.node_id
+			&& notification.source_id == mapc_selected_peer_id) {
+		trigger_CTS_timeout.Cancel();
+		incoming_notification = notification;
+		receiving_from_node_id = notification.source_id;
+		// Initialize power_rx_interest so that SINR is correct if an interferer
+		// arrives during the CTS reception (HandleStartTX_StateRxData uses it).
+		UpdateSINRFromNotification(notification);
+		node_state = STATE_RX_CTS_MAPC;
+		LOGS(node_params.save_node_logs, node_logger.file,
+			"%.15f;N%d;S%d;%s;%s Receiving CTS (answer to MU-RTS/TXS) from N%d -> STATE_RX_CTS_MAPC\n",
+			SimTime(), node_params.node_id, STATE_RX_CTS_MAPC, LOG_D07, LOG_LVL2,
 			notification.source_id);
 	}
 }

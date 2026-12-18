@@ -182,6 +182,7 @@ component Node : public TypeII{
 		// MAPC wait-state handlers
 		void HandleStartTX_StateWaitIcr(const Notification &notification);
 		void HandleStartTX_StateWaitMuRts(const Notification &notification);
+		void HandleStartTX_StateWaitCtsMapc(const Notification &notification);
 		void HandleStartTX_StateWaitTf(const Notification &notification);
 
 		// InportSomeNodeFinishTX per-state handlers
@@ -192,6 +193,8 @@ component Node : public TypeII{
 		void HandleFinishTX_StateRxIcf(const Notification &notification);
 		void HandleFinishTX_StateRxIcr(const Notification &notification);
 		void HandleFinishTX_StateRxMuRts(const Notification &notification);
+		void HandleFinishTX_StateRxCtsMapc(const Notification &notification);
+		void StartTxsSlotData();
 		void HandleFinishTX_StateRxTf(const Notification &notification);
 		void HandleFinishTX_StateWaitAckTf(const Notification &notification);
 		void ProceedAfterIcr();
@@ -224,11 +227,16 @@ component Node : public TypeII{
 		int  mapc_peer_rank_gap_exceeded;		///> Set by ProceedAfterIcr (Phase 2b): TRUE if the peer's AC rank gap exceeds COTDMA_PROPORTIONAL_MAX_RANK_GAP -- denied outright (zero overhead), read by the MU-RTS grant decision in node_fsm_methods.h
 		int  mapc_nav_slot_holder_id;			///> Third party in NAV: AP granted the Co-TDMA slot by the last MU-RTS/TXS heard (NODE_ID_NONE if none); its DATA truncates the NAV to the slot's real end
 		int  mapc_time_sharing_round;			///> TRUE during a Co-SR TXOP that fell back to time sharing (infeasible simultaneous TX): coordinator and peer follow the Co-TDMA DATA/ACK + MU-RTS/TXS rules. Set by ProceedAfterIcr (coordinator) / HandleStartTX_StateWaitTf (peer), cleared by RestartNode
+		int  nav_reset_ref_source;				///> NAV reset: source of the ICF / MU-RTS/TXS that set the NAV
+		int  nav_reset_ref_packet_id;			///> NAV reset: packet id of that frame
+		int  nav_reset_ref_type;				///> NAV reset: packet type of that frame
+		int  mapc_sifs_start;					///> TRUE: the next ScheduleTransmission starts the frame SIFS later and without the random tie-breaking offset. Set when a MAPC frame answers the end of another one: the coordinator's TF or DATA after the ICR, both APs' DATA after the TF, the coordinated AP's DATA after the MU-RTS/TXS. Cleared by ScheduleTransmission and RestartNode
 		double mapc_txop_data_budget;			///> Total DATA duration available for this TXOP (set at ICF time)
 		double mapc_txop_per_ap_data_duration;	///> Coordinator's OWN DATA allocation after TXOP split (set after ICR); may exceed the peer's share under Co-TDMA proportional sharing
 		double mapc_txop_peer_data_duration;	///> Co-TDMA (coordinator only): peer's DATA allocation, sent via MU-RTS -- equals mapc_txop_per_ap_data_duration for a same-or-better-priority peer (50/50), smaller for a lower-priority one (proportional share)
 		double mapc_icr_requested_duration;		///> Co-SR/BF: coordinated AP's desired DATA duration from ICR
 		Notification mu_rts_notification;		///> MU-RTS/TXS frame (coordinator, Co-TDMA)
+		Notification cts_mapc_notification;		///> CTS answering the MU-RTS/TXS (coordinated AP, Co-TDMA)
 		Notification tf_notification;			///> Trigger Frame notification (coordinator, Co-BF/Co-SR)
 		Notification ack_tf_notification;		///> ACK TF (coordinator, Co-BF/Co-SR simultaneous ACK request)
 		int  mapc_active_group_idx;				///> Index into wlan.mapc_group_ids[] for current TXOP
@@ -481,6 +489,7 @@ component Node : public TypeII{
 		Timer <trigger_t> trigger_CTS_timeout;			// Trigger when CTS hasn't arrived in time
 		Timer <trigger_t> trigger_DATA_timeout; 		// Trigger when DATA TX could not start due to RTS/CTS failure
 		Timer <trigger_t> trigger_NAV_timeout;  		// Trigger for the NAV
+		Timer <trigger_t> trigger_nav_reset;			// NAV reset: fires if no frame follows the ICF or MU-RTS/TXS that set the NAV
 		Timer <trigger_t> trigger_inter_bss_NAV_timeout;// Trigger for the inter-BSS NAV (only used in the SR operation)
 		Timer <trigger_t> trigger_preoccupancy; 		// Trigger for delaying 1 ps the occupancy of channels after channel range selection
 		Timer <trigger_t> trigger_restart_sta; 			// Trigger for retarding the STA restart enough time to handle same time RTS finish events
@@ -505,6 +514,7 @@ component Node : public TypeII{
 		inport inline void CtsTimeout(trigger_t& t1);
 		inport inline void DataTimeout(trigger_t& t1);
 		inport inline void NavTimeout(trigger_t& t1);
+		inport inline void NavReset(trigger_t& t1);
 		inport inline void StartTransmission(trigger_t& t1);
 		inport inline void CallRestartSta(trigger_t& t1);
 		inport inline void CallSensing(trigger_t& t1);
@@ -533,6 +543,7 @@ component Node : public TypeII{
 			connect trigger_DATA_timeout.to_component,DataTimeout;
 			connect trigger_NAV_timeout.to_component,NavTimeout;
 			connect trigger_inter_bss_NAV_timeout.to_component,NavTimeout;
+			connect trigger_nav_reset.to_component,NavReset;
 			connect trigger_preoccupancy.to_component,StartTransmission;
 			connect trigger_restart_sta.to_component,CallRestartSta;
 			connect trigger_wait_collisions.to_component,CallSensing;
@@ -756,6 +767,10 @@ void Node :: InitializeVariables() {
 	mapc_peer_rank_gap_exceeded = FALSE;
 	mapc_nav_slot_holder_id = NODE_ID_NONE;
 	mapc_time_sharing_round = FALSE;
+	mapc_sifs_start = FALSE;
+	nav_reset_ref_source = NODE_ID_NONE;
+	nav_reset_ref_packet_id = -1;
+	nav_reset_ref_type = -1;
 	mapc_txop_data_budget            = 0.0;
 	mapc_txop_per_ap_data_duration   = 0.0;
 	mapc_txop_peer_data_duration     = 0.0;
@@ -773,6 +788,9 @@ void Node :: InitializeVariables() {
 	node_stats.num_icr_tx = 0;
 	node_stats.num_tf_rx  = 0;
 	node_stats.num_mu_rts_rx = 0;
+	node_stats.num_cts_mapc_tx = 0;
+	node_stats.num_cts_mapc_rx = 0;
+	node_stats.num_cts_mapc_timeouts = 0;
 	node_stats.num_mapc_slots_denied_no_data      = 0;
 	node_stats.num_mapc_slots_denied_ac_priority  = 0;
 	node_stats.num_mapc_slots_denied_icr_timeout  = 0;

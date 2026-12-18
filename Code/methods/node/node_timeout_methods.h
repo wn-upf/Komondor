@@ -95,6 +95,19 @@ void Node :: AckTimeout(trigger_t &){
  */
 void Node :: CtsTimeout(trigger_t &){
 
+	// MAPC Co-TDMA: no CTS answered the MU-RTS/TXS. The coordinator's own DATA was
+	// already acknowledged, so no packet is affected and the CW is unchanged: the
+	// sharing attempt simply failed.
+	if (node_state == STATE_WAIT_CTS_MAPC) {
+		LOGS(node_params.save_node_logs, node_logger.file,
+			"%.15f;N%d;S%d;%s;%s CTS TIMEOUT after MU-RTS/TXS (N%d did not answer). Restarting.\n",
+			SimTime(), node_params.node_id, node_state, LOG_D17, LOG_LVL2, mapc_selected_peer_id);
+		++node_stats.num_cts_mapc_timeouts;
+		++mapc_current_peer_idx;
+		RestartNode(FALSE);
+		return;
+	}
+
 	// MAPC Co-TDMA: ICR timeout — coordinated AP did not reply to ICF.
 	// The TXOP was grabbed fairly; continue with solo DATA instead of wasting it.
 	if (node_state == STATE_WAIT_ICR
@@ -186,6 +199,28 @@ void Node :: DataTimeout(trigger_t &){
 }
 
 /**
+ * NAV reset after an unanswered ICF or MU-RTS/TXS (as the IEEE 802.11 NAV reset after an
+ * RTS / MU-RTS): a node whose NAV was last set by such a frame may reset it if no frame
+ * starts within 2*SIFS + response (ICR / CTS) + aRxPHYStartDelay + 2*slot after its end,
+ * i.e., the exchange it announced did not take place. Armed in InportSomeNodeFinishTX,
+ * cancelled in InportSomeNodeStartTX when a frame is detected.
+ */
+void Node :: NavReset(trigger_t &){
+	if (node_state != STATE_NAV
+			|| nav_notification.source_id != nav_reset_ref_source
+			|| nav_notification.packet_id != nav_reset_ref_packet_id
+			|| nav_notification.packet_type != nav_reset_ref_type) return;
+	LOGS(node_params.save_node_logs, node_logger.file,
+		"%.15f;N%d;S%d;%s;%s NAV RESET: no frame followed the %s from N%d\n",
+		SimTime(), node_params.node_id, node_state, LOG_D17, LOG_LVL2,
+		(nav_reset_ref_type == PACKET_TYPE_ICF) ? "ICF" : "MU-RTS/TXS", nav_reset_ref_source);
+	// End the NAV now, through the usual NAV timeout path
+	trigger_inter_bss_NAV_timeout.Cancel();
+	trigger_NAV_timeout.Cancel();
+	trigger_NAV_timeout.Set(SimTime());
+}
+
+/**
  * Handle the NAV timeout. It is called when NAV timeout is triggered.
  */
 void Node :: NavTimeout(trigger_t &){
@@ -208,7 +243,7 @@ void Node :: NavTimeout(trigger_t &){
 			|| node_state == STATE_TX_TF || node_state == STATE_TX_ACK_TF
 			|| node_state == STATE_TX_DSO_ICF || node_state == STATE_TX_DATA_DSO
 			|| node_state == STATE_TX_NPCA_ICF || node_state == STATE_TX_DATA_NPCA
-			|| node_state == STATE_TX_NPCA_ICR) return;
+			|| node_state == STATE_TX_NPCA_ICR || node_state == STATE_TX_CTS_MAPC) return;
 
 	if(node_is_transmitter){
 

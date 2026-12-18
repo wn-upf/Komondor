@@ -293,6 +293,7 @@ void Node :: HandleStartTX_StateSensing(const Notification &notification) {
 			|| notification.packet_type == PACKET_TYPE_TF
 			|| notification.packet_type == PACKET_TYPE_ACK_TF
 			|| notification.packet_type == PACKET_TYPE_MU_RTS_TXS
+			|| notification.packet_type == PACKET_TYPE_CTS_MAPC
 			|| notification.packet_type == PACKET_TYPE_DSO_ICF
 			|| notification.packet_type == PACKET_TYPE_NPCA_ICF) {
 
@@ -377,15 +378,20 @@ void Node :: HandleStartTX_StateSensing(const Notification &notification) {
 					LOGS(node_params.save_node_logs, node_logger.file,
 						"%.15f;N%d;S%d;%s;%s ICR for own MAPC group %d: stay in SENSING to receive upcoming DATA\n",
 						SimTime(), node_params.node_id, node_state, LOG_D08, LOG_LVL3, notification.mapc_group_id);
-				// MAPC Co-TDMA: if MU-RTS/TXS is addressed to our own AP, don't set NAV -
-				// our AP will send DATA to us in the upcoming slot, so we must stay in STATE_SENSING.
-				} else if (notification.packet_type == PACKET_TYPE_MU_RTS_TXS
-						&& node_params.node_type == NODE_TYPE_STA
-						&& notification.destination_id == wlan.ap_id) {
+				// MAPC Co-TDMA: if MU-RTS/TXS is addressed to our own AP (or our own AP answers
+				// it with a CTS), don't set NAV - our AP will send DATA to us in the upcoming
+				// slot, so we must stay in STATE_SENSING.
+				} else if (node_params.node_type == NODE_TYPE_STA
+						&& ((notification.packet_type == PACKET_TYPE_MU_RTS_TXS
+								&& notification.destination_id == wlan.ap_id)
+							|| (notification.packet_type == PACKET_TYPE_CTS_MAPC
+								&& notification.source_id == wlan.ap_id))) {
 					if (node_is_transmitter) PauseBackoff();
 					LOGS(node_params.save_node_logs, node_logger.file,
-						"%.15f;N%d;S%d;%s;%s MU-RTS/TXS to own AP N%d: stay in SENSING to receive upcoming DATA\n",
-						SimTime(), node_params.node_id, node_state, LOG_D08, LOG_LVL3, wlan.ap_id);
+						"%.15f;N%d;S%d;%s;%s %s own AP N%d: stay in SENSING to receive upcoming DATA\n",
+						SimTime(), node_params.node_id, node_state, LOG_D08, LOG_LVL3,
+						(notification.packet_type == PACKET_TYPE_CTS_MAPC) ? "CTS (answer to MU-RTS/TXS) from" : "MU-RTS/TXS to",
+						wlan.ap_id);
 				} else if(pause) {
 
 					// Check if node has to freeze the BO (if it is not already frozen)
@@ -476,6 +482,28 @@ void Node :: HandleStartTX_StateSensing(const Notification &notification) {
  * Handle InportSomeNodeStartTX for STATE_NAV
  */
 void Node :: HandleStartTX_StateNav(const Notification &notification) {
+
+	// MAPC: an ICF that invites us is answered in NAV only if the NAV was set by a frame
+	// of that same coordinator (as for a CTS in response to an MU-RTS: the NAV is ignored
+	// when it was set by the TXOP holder that sends the MU-RTS). Otherwise the NAV holds;
+	// a NAV set by an unanswered ICF of another AP is released by the NAV reset (NavReset).
+	if (notification.packet_type == PACKET_TYPE_ICF
+			&& notification.destination_id == NODE_ID_MAPC_BROADCAST
+			&& wlan.mapc_enabled
+			&& node_params.node_type == NODE_TYPE_AP
+			&& wlan.FindMapcGroupIdx(notification.mapc_group_id) >= 0
+			&& notification.mapc_target_ap_id == node_params.node_id
+			&& nav_notification.source_id == notification.source_id) {
+		trigger_NAV_timeout.Cancel();
+		trigger_inter_bss_NAV_timeout.Cancel();
+		trigger_nav_reset.Cancel();
+		LOGS(node_params.save_node_logs, node_logger.file,
+			"%.15f;N%d;S%d;%s;%s ICF from N%d invites us, NAV set by that same AP: leaving NAV to answer\n",
+			SimTime(), node_params.node_id, node_state, LOG_D08, LOG_LVL3, notification.source_id);
+		node_state = STATE_SENSING;
+		HandleStartTX_StateSensing(notification);
+		return;
+	}
 
 	int nav_collision(0);
 	int inter_bss_nav_collision(0);
@@ -766,7 +794,9 @@ void Node :: HandleStartTX_StateNav(const Notification &notification) {
 			|| notification.packet_type == PACKET_TYPE_DATA
 			|| notification.packet_type == PACKET_TYPE_ACK
 			|| notification.packet_type == PACKET_TYPE_ICF
-			|| notification.packet_type == PACKET_TYPE_MU_RTS_TXS) {	// PACKET TYPE RTS OR CTS
+			|| notification.packet_type == PACKET_TYPE_TF
+			|| notification.packet_type == PACKET_TYPE_MU_RTS_TXS
+			|| notification.packet_type == PACKET_TYPE_CTS_MAPC) {	// PACKET TYPE RTS OR CTS
 
 			// TODO: determine if can be decoded!
 
@@ -887,23 +917,31 @@ void Node :: HandleStartTX_StateNav(const Notification &notification) {
 						&& notification.source_id == mapc_nav_slot_holder_id);
 					if (notification.mapc_group_id > 0
 							&& (notification.packet_type == PACKET_TYPE_MU_RTS_TXS
+								|| notification.packet_type == PACKET_TYPE_CTS_MAPC
 								|| notification.packet_type == PACKET_TYPE_ICF
+								|| notification.packet_type == PACKET_TYPE_TF
 								|| _slot_holder_data)) {
 
 						if (notification.packet_type == PACKET_TYPE_MU_RTS_TXS) {
-							// nav_time covers SIFS+DATA+SIFS+ACK *after* the MU-RTS frame itself
-							current_nav_time = notification.tx_duration + notification.tx_info.nav_time;
+							// nav_time covers MU-RTS+SIFS+DATA+SIFS+ACK from the MU-RTS start
+							current_nav_time = notification.tx_info.nav_time;
 							mapc_nav_slot_holder_id = notification.destination_id;
+						} else if (notification.packet_type == PACKET_TYPE_CTS_MAPC) {
+							// nav_time covers CTS+SIFS+DATA+SIFS+ACK from the CTS start;
+							// the CTS sender holds the slot
+							current_nav_time = notification.tx_info.nav_time;
+							mapc_nav_slot_holder_id = notification.source_id;
 						} else if (_slot_holder_data) {
 							// DATA's nav_time already covers DATA+SIFS+ACK from its own start
 							current_nav_time = notification.tx_info.nav_time;
 							mapc_nav_slot_holder_id = NODE_ID_NONE;
 						} else {
-							// ICF's nav_time already covers the round from its own start
+							// ICF's / TF's nav_time already covers the round from its own start
 							current_nav_time = notification.tx_info.nav_time;
 							mapc_nav_slot_holder_id = NODE_ID_NONE;
 						}
 						time_to_trigger = SimTime() + current_nav_time - TIME_OUT_EXTRA_TIME;
+						nav_notification = notification;	// the frame that now defines the NAV
 
 						if (sr_state.spatial_reuse_enabled && sr_state.type_last_sensed_packet != INTRA_BSS_FRAME) {
 							trigger_inter_bss_NAV_timeout.Cancel();
@@ -1578,7 +1616,6 @@ void Node :: HandleStartTX_StateWaitData(const Notification &notification) {
 
 }
 
-
 void Node :: InportSomeNodeStartTX(Notification &notification){
 
 	LOGS(node_params.save_node_logs, node_logger.file,
@@ -1689,6 +1726,13 @@ void Node :: InportSomeNodeStartTX(Notification &notification){
 			received_power_array[notification.source_id] =
 				ComputePowerReceived(distances_array[notification.source_id],
 				notification.tx_info.tx_power, node_params.central_frequency, node_params.path_loss_model);
+		}
+
+		// NAV reset (see NavReset): a detected frame (PHY-RXSTART) within the response
+		// window means the announced exchange is going on: keep the NAV.
+		if (trigger_nav_reset.Active()
+				&& received_power_array[notification.source_id] >= current_pd) {
+			trigger_nav_reset.Cancel();
 		}
 
 		// 802.11 CTS bandwidth rule: an RTS addressed to this node is answered based on
@@ -1824,6 +1868,7 @@ void Node :: InportSomeNodeStartTX(Notification &notification){
 			case STATE_TX_DSO_ICF:
 			case STATE_TX_NPCA_ICF:
 			case STATE_TX_NPCA_ICR:
+			case STATE_TX_CTS_MAPC:
 			case STATE_RX_DSO_ICR:
 			case STATE_RX_NPCA_ICR:{
 				HandleStartTX_StateTxData(notification);
@@ -1834,6 +1879,7 @@ void Node :: InportSomeNodeStartTX(Notification &notification){
 			case STATE_RX_ICF:
 			case STATE_RX_ICR:
 			case STATE_RX_MU_RTS:
+			case STATE_RX_CTS_MAPC:
 			case STATE_RX_TF:{
 				HandleStartTX_StateRxData(notification);
 				break;
@@ -1846,6 +1892,11 @@ void Node :: InportSomeNodeStartTX(Notification &notification){
 			/* ---------- */
 			case STATE_WAIT_MU_RTS:{
 				HandleStartTX_StateWaitMuRts(notification);
+				break;
+			}
+			/* ---------- */
+			case STATE_WAIT_CTS_MAPC:{
+				HandleStartTX_StateWaitCtsMapc(notification);
 				break;
 			}
 			/* ---------- */
@@ -2417,7 +2468,11 @@ void Node :: InportSomeNodeFinishTX(Notification &notification){
 								mu_rts_notification.mapc_group_id = wlan.mapc_group_ids[mapc_active_group_idx];
 								// MU-RTS NAV covers AP_B's DATA + ACK slot, sized to its actual
 								// (possibly proportionally-reduced) allocation, not the coordinator's own.
-								current_nav_time = SIFS + mapc_txop_peer_data_duration + SIFS + ack_duration;
+								// Like every other frame's nav_time, it counts from the frame's own start
+								// (receivers arm the NAV when the MU-RTS starts):
+								// MU-RTS + SIFS + CTS + SIFS + DATA + SIFS + ACK.
+								current_nav_time = current_tx_duration + SIFS + cts_duration + SIFS
+									+ mapc_txop_peer_data_duration + SIFS + ack_duration;
 								mu_rts_notification.tx_info.nav_time = current_nav_time;
 								// Pass the peer's own (possibly asymmetric) duration allocation
 								mu_rts_notification.tx_info.mapc_allocated_data_duration = mapc_txop_peer_data_duration;
@@ -2816,7 +2871,9 @@ void Node :: InportSomeNodeFinishTX(Notification &notification){
 			case STATE_TX_DSO_ICF:
 			case STATE_RX_DSO_ICR:
 			case STATE_TX_NPCA_ICF:
-			case STATE_TX_NPCA_ICR:{
+			case STATE_TX_NPCA_ICR:
+			case STATE_TX_CTS_MAPC:
+			case STATE_WAIT_CTS_MAPC:{
 				HandleFinishTX_StateTxData(notification);
 				break;
 			}
@@ -2852,6 +2909,10 @@ void Node :: InportSomeNodeFinishTX(Notification &notification){
 				HandleFinishTX_StateRxMuRts(notification);
 				break;
 			}
+			case STATE_RX_CTS_MAPC:{
+				HandleFinishTX_StateRxCtsMapc(notification);
+				break;
+			}
 			case STATE_RX_TF:{
 				HandleFinishTX_StateRxTf(notification);
 				break;
@@ -2869,6 +2930,22 @@ void Node :: InportSomeNodeFinishTX(Notification &notification){
 		}
 
 
+	}
+
+	// NAV reset (see NavReset): if an ICF or MU-RTS/TXS that set our NAV has just ended,
+	// reset the NAV unless a frame starts within the response window.
+	if ((notification.packet_type == PACKET_TYPE_ICF || notification.packet_type == PACKET_TYPE_MU_RTS_TXS)
+			&& notification.source_id != node_params.node_id
+			&& node_state == STATE_NAV
+			&& nav_notification.source_id == notification.source_id
+			&& nav_notification.packet_type == notification.packet_type
+			&& nav_notification.packet_id == notification.packet_id) {
+		nav_reset_ref_source    = notification.source_id;
+		nav_reset_ref_packet_id = notification.packet_id;
+		nav_reset_ref_type      = notification.packet_type;
+		double time_to_reset = SimTime() + 2 * SIFS + notification.tx_info.cts_duration
+			+ RX_PHY_START_DELAY + 2 * SLOT_TIME;
+		trigger_nav_reset.Set(FixTimeOffset(time_to_reset, 13, 12));
 	}
 
 	// STATISTICS: compute the time the channel is idle (Node 0 is responsible to monitors this)

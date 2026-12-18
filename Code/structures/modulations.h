@@ -51,44 +51,54 @@
 #define _MCS_CONFIGURATION_
 
 struct Mcs_array {
-   static const int modulation_bits[14];
-   static const double coding_rates[14];
+   static const int modulation_bits[18];
+   static const double coding_rates[18];
 };
 
 // Sergio on 5 Oct 2017
 // - Include MCS indeces corresponding to IEEE 802.11ax
-const int Mcs_array::modulation_bits[14] = {	// row: MCS index, column 1: bits of modulation & column 2: coding rate
+// Francesc on 18 Dec 2026
+// - Added indices from IEEE 802.11bn
+const int Mcs_array::modulation_bits[18] = {	// row: MCS index, column 1: bits of modulation & column 2: coding rate
 	1,	// MCS 0: BPSK
 	2,	// MCS 1: QPSK
 	2,	// MCS 2: QPSK
-	4,	// MCS 3: 16-QAM
+	2,	// MCS 3: QPSK
 	4,	// MCS 4: 16-QAM
-	6,	// MCS 5: 64-QAM
-	6,	// MCS 6: 64-QAM
-	6,	// MCS 7: 64-QAM
-	8,	// MCS 8: 256-QAM
-	8,	// MCS 9: 256-QAM
-	10,	// MCS 10: 1024-QAM
-	10,	// MCS 11: 1024-QAM
-	12, // MCS 12: 4096-QAM (11be)
-    12  // MCS 13: 4096-QAM (11be)
+	4,	// MCS 5: 16-QAM
+	4,	// MCS 6: 16-QAM
+	4,	// MCS 7: 16-QAM
+	6,	// MCS 8: 64-QAM
+	6,	// MCS 9: 64-QAM
+	6,	// MCS 10: 64-QAM
+	8,	// MCS 11: 256-QAM
+	8,	// MCS 12: 256-QAM
+	8,	// MCS 13: 256-QAM
+	10,	// MCS 14: 1024-QAM
+	10,	// MCS 15: 1024-QAM
+	12, // MCS 16: 4096-QAM (11be)
+    12  // MCS 17: 4096-QAM (11be)
 };
 
-const double Mcs_array::coding_rates[14] = {	// row: MCS index, column 1: bits of modulation & column 2: coding rate
+const double Mcs_array::coding_rates[18] = {	// row: MCS index, column 1: bits of modulation & column 2: coding rate
 	1/double(2),	// MCS 0
 	1/double(2),	// MCS 1
-	3/double(4),	// MCS 2
-	1/double(2),	// MCS 3
-	3/double(4),	// MCS 4
-	1/double(2),	// MCS 5
-	2/double(3),	// MCS 6
-	3/double(4),	// MCS 7
-	3/double(4),	// MCS 8
-	5/double(6),	// MCS 9
-	3/double(4),	// MCS 10
-	5/double(6),	// MCS 11
+	2/double(3),	// MCS 2
+	3/double(4),	// MCS 3
+	1/double(2),	// MCS 4
+	2/double(3),	// MCS 5
+	3/double(4),	// MCS 6
+	5/double(6),	// MCS 7
+	2/double(3),	// MCS 8
+	3/double(4),	// MCS 9
+	5/double(6),	// MCS 10
+	2/double(3),	// MCS 11
 	3/double(4),	// MCS 12
-	5/double(6)		// MCS 13
+	5/double(6),	// MCS 13
+	3/double(4),	// MCS 14
+	5/double(6),	// MCS 15
+	3/double(4),    // MCS 16
+	5/double(6)		// MCS 17
 };
 
 /**

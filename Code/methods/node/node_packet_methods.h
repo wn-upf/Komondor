@@ -285,6 +285,14 @@ Notification Node :: GenerateNotification(int packet_type, int destination_id, i
 			break;
 		}
 
+		case PACKET_TYPE_CTS_MAPC:{
+			// CTS answering the MU-RTS/TXS: same size as a CTS. Its NAV protects the
+			// coordinated AP's slot around the coordinated AP (DATA + its ACK).
+			notification.frame_length = IEEE_AX_CTS_LENGTH;
+			notification.tx_info.nav_time = current_nav_time;
+			break;
+		}
+
 		case PACKET_TYPE_ACK_TF:{
 			// MAPC ACK Trigger Frame — similar size to RTS/CTS. NAV covers the ACK TF and
 			// the BA it solicits (counted from the frame start, as in ComputeNavTime), so
@@ -423,6 +431,16 @@ void Node :: SendResponsePacket(trigger_t &){
 			break;
 		}
 
+		case STATE_TX_CTS_MAPC:{
+			LOGS(node_params.save_node_logs, node_logger.file,
+				"%.15f;N%d;S%d;%s;%s SIFS completed after MU-RTS/TXS, sending CTS to N%d...\n",
+				SimTime(), node_params.node_id, node_state, LOG_I00, LOG_LVL3, current_destination_id);
+			outportSelfStartTX(cts_mapc_notification);
+			time_to_trigger = SimTime() + current_tx_duration;
+			trigger_toFinishTX.Set(FixTimeOffset(time_to_trigger, 13, 12));
+			break;
+		}
+
 		case STATE_TX_ACK_TF:{
 			LOGS(node_params.save_node_logs, node_logger.file,
 				"%.15f;N%d;S%d;%s;%s SIFS completed after DATA, sending ACK TF (broadcast)...\n",
@@ -539,8 +557,21 @@ void Node :: ScheduleTransmission(int first_packet_type){
 	}
 	// ------------------------------------------------------------------------
 
+	// MAPC frame answering the end of another one (ICR, TF, MU-RTS/TXS): it starts
+	// SIFS later, as any response frame, and without the random tie-breaking offset
+	// (there is no backoff tie to break, and the peer's timers allow no slack).
+	double sifs_offset = 0;
+	if (mapc_sifs_start) {
+		sifs_offset = SIFS;
+		time_rand_value = 0;
+		mapc_sifs_start = FALSE;
+		LOGS(node_params.save_node_logs,node_logger.file,
+			"%.15f;N%d;S%d;%s;%s Frame starts after SIFS (at %.12f)\n",
+			SimTime(), node_params.node_id, node_state, LOG_F04, LOG_LVL3, SimTime() + SIFS);
+	}
+
 	// Send preoccupancy trigger and trigger to finish transmission
-	time_to_trigger = SimTime() + time_rand_value;
+	time_to_trigger = SimTime() + sifs_offset + time_rand_value;
 	trigger_preoccupancy.Set(FixTimeOffset(time_to_trigger,13,12));
 	if (first_packet_type == PACKET_TYPE_RTS) {
 		rts_notification.tx_info.preoccupancy_duration = time_rand_value;
@@ -555,7 +586,7 @@ void Node :: ScheduleTransmission(int first_packet_type){
 		data_notification.tx_info.preoccupancy_duration = time_rand_value;
 	}
 
-	time_to_trigger = SimTime() + current_tx_duration;
+	time_to_trigger = SimTime() + sifs_offset + current_tx_duration;
 
 	trigger_toFinishTX.Set(FixTimeOffset(time_to_trigger,13,12));
 	trigger_start_backoff.Cancel();	// Safety instruction
@@ -1152,7 +1183,16 @@ void Node :: PrepareNewTransmission() {
 		current_tx_duration = rts_duration;
 
 		// NAV covers the full MAPC exchange; computed by ComputeNavTime STATE_TX_ICF case
-		current_nav_time = ComputeNavTime(STATE_TX_ICF, rts_duration, cts_duration, data_duration, ack_duration, SIFS);
+		// Co-TDMA: ICF + SIFS + ICR + SIFS + own DATA + SIFS + ACK; the peer's slot is
+		// covered by the MU-RTS/TXS NAV. Co-BF/Co-SR: ICF + SIFS + ICR + SIFS + the whole
+		// TF round (TF + SIFS + DATA + sequential ACK phase), with the coordinator's own
+		// DATA duration; the TF re-arms it with the agreed one.
+		if (wlan.mapc_method_ids[mapc_active_group_idx] == CO_TDMA) {
+			current_nav_time = ComputeNavTime(STATE_TX_ICF, rts_duration, cts_duration, data_duration, ack_duration, SIFS);
+		} else {
+			current_nav_time = rts_duration + SIFS + cts_duration + SIFS
+				+ ComputeNavTime(STATE_TX_TF, rts_duration, cts_duration, data_duration, ack_duration, SIFS);
+		}
 		current_nav_time = FixTimeOffset(current_nav_time,13,12);
 
 		time_rand_value = 0;
@@ -1192,7 +1232,8 @@ void Node :: PrepareNewTransmission() {
 		// Co-SR simultaneous DATA: suppress random jitter so both APs fire at the exact
 		// same simulation time. The random offset exists only to break backoff ties, which
 		// is not relevant here since neither AP is contending — both start immediately.
-		if (!(wlan.mapc_enabled && sr_state.mapc_cosr_active)) {
+		// The same holds for any MAPC DATA sent SIFS after an ICR, TF or MU-RTS/TXS.
+		if (!(wlan.mapc_enabled && sr_state.mapc_cosr_active) && !mapc_sifs_start) {
 			int rand_number_data (2 + rand() % (MAX_NUM_RAND_TIME-2));
 			time_rand_value = (double) rand_number_data * MAX_DIFFERENCE_SAME_TIME/MAX_NUM_RAND_TIME;
 			time_rand_value = FixTimeOffset(time_rand_value,13,12);
@@ -1429,13 +1470,16 @@ void Node :: MyTxFinished(trigger_t &){
 				notification.tx_info.mapc_allocated_data_duration =
 					mu_rts_notification.tx_info.mapc_allocated_data_duration;
 				outportSelfFinishTX(notification);
+				++node_stats.num_mu_rts_tx;
+				// The coordinated AP answers with a CTS (PACKET_TYPE_CTS_MAPC) after SIFS.
+				// Same timeout as the ICR after the ICF: the CTS must start by then.
+				node_state = STATE_WAIT_CTS_MAPC;
+				time_to_trigger = SimTime() + SIFS + notification.tx_info.cts_duration;
+				trigger_CTS_timeout.Set(FixTimeOffset(time_to_trigger, 13, 12));
 				LOGS(node_params.save_node_logs, node_logger.file,
-					"%.15f;N%d;S%d;%s;%s MU-RTS/TXS #%d tx finished. Advancing round-robin and restarting.\n",
+					"%.15f;N%d;S%d;%s;%s MU-RTS/TXS #%d tx finished. Waiting for the CTS from N%d until %.12f\n",
 					SimTime(), node_params.node_id, node_state, LOG_G00, LOG_LVL2,
-					notification.packet_id);
-				++mapc_current_peer_idx;
-			++node_stats.num_mu_rts_tx;
-				RestartNode(FALSE);
+					notification.packet_id, current_destination_id, trigger_CTS_timeout.GetTime());
 			} else {
 				// Normal RTS: wait for CTS
 				// Set CTS timeout and change state to STATE_WAIT_CTS
@@ -1642,6 +1686,15 @@ void Node :: MyTxFinished(trigger_t &){
 			break;
 		}
 
+		case STATE_TX_CTS_MAPC:{	// CTS answering the MU-RTS/TXS sent: DATA follows after SIFS
+			outportSelfFinishTX(cts_mapc_notification);
+			LOGS(node_params.save_node_logs, node_logger.file,
+				"%.15f;N%d;S%d;%s;%s CTS to N%d tx finished. Starting the shared slot's DATA\n",
+				SimTime(), node_params.node_id, node_state, LOG_G00, LOG_LVL2, current_destination_id);
+			StartTxsSlotData();
+			break;
+		}
+
 		case STATE_TX_ICR:{		// ICR sent (wait for MU-RTS/TXS or TF)
 			outportSelfFinishTX(icr_notification);
 			int icr_rejected = FALSE;
@@ -1704,7 +1757,8 @@ void Node :: MyTxFinished(trigger_t &){
 				"%.15f;N%d;S%d;%s;%s TF #%d tx finished. Coordinator starts DATA simultaneously.\n",
 				SimTime(), node_params.node_id, node_state, LOG_G00, LOG_LVL2, notification.packet_id);
 
-			// Coordinator also transmits DATA immediately after SIFS (simultaneous with coordinated AP)
+			// Coordinator transmits DATA SIFS after the TF (simultaneous with the coordinated AP)
+			mapc_sifs_start = TRUE;
 			exchange_sequence = IEEE_802_11_NO_RTS_CTS;
 			SelectDestination();
 			// Apply STA BW cap for the coordinator's DATA phase (ICF used full BW; DATA is unicast).
@@ -1955,13 +2009,41 @@ void Node :: NpcaSwitchBack(trigger_t &) {
  * HandleFinishTX_StateRxIcf: coordinated AP responds with ICR after receiving ICF
  */
 void Node :: HandleFinishTX_StateRxIcf(const Notification &notification) {
+	// Only the end of the ICF being received counts: the end of an overlapping ICF of
+	// another coordinator (simultaneous backoff expiry) is interference, not an invitation.
 	if (notification.packet_type != PACKET_TYPE_ICF
 			|| notification.destination_id != NODE_ID_MAPC_BROADCAST
+			|| notification.source_id != incoming_notification.source_id
 			|| notification.mapc_group_id != wlan.mapc_group_ids[mapc_active_group_idx]) return;
 	// Only coordinated APs (not STAs) respond; only the targeted AP responds with ICR
 	if (node_params.node_type != NODE_TYPE_AP) return;
 	if (notification.mapc_target_ap_id != node_params.node_id) {
-		RestartNode(FALSE);
+		// ICF of our group for another peer (groups of 3+ APs): the coordinator and that
+		// peer own the channel for the rest of the round. Defer until the end of the ICF's
+		// NAV (counted from the ICF start), as any other node that decodes the ICF does.
+		coordinator_ap_id = NODE_ID_NONE;
+		double nav_end = incoming_notification.timestamp + incoming_notification.tx_info.nav_time;
+		if (incoming_notification.packet_type == PACKET_TYPE_ICF
+				&& nav_end - TIME_OUT_EXTRA_TIME > SimTime()) {
+			if (node_is_transmitter) PauseBackoff();
+			nav_notification = incoming_notification;
+			current_nav_time = nav_end - SimTime();
+			time_to_trigger = nav_end - TIME_OUT_EXTRA_TIME;
+			if (sr_state.spatial_reuse_enabled && sr_state.type_last_sensed_packet != INTRA_BSS_FRAME) {
+				trigger_inter_bss_NAV_timeout.Set(FixTimeOffset(time_to_trigger, 13, 12));
+			} else {
+				trigger_NAV_timeout.Set(FixTimeOffset(time_to_trigger, 13, 12));
+			}
+			node_state = STATE_NAV;
+			node_stats.last_time_not_in_nav = SimTime();
+			++node_stats.times_went_to_nav;
+			LOGS(node_params.save_node_logs, node_logger.file,
+				"%.15f;N%d;S%d;%s;%s ICF from N%d invites N%d, not us: entering NAV during %.12f (until %.12f)\n",
+				SimTime(), node_params.node_id, node_state, LOG_D08, LOG_LVL3,
+				notification.source_id, notification.mapc_target_ap_id, current_nav_time, time_to_trigger);
+		} else {
+			RestartNode(FALSE);
+		}
 		return;
 	}
 
@@ -2029,9 +2111,11 @@ void Node :: HandleFinishTX_StateRxIcf(const Notification &notification) {
 
 	sr_state.flag_change_in_tx_power = FALSE;
 
-	double sifs_delay = (wlan.mapc_method_ids[mapc_active_group_idx] == CO_TDMA)
-		? SIFS
-		: SIFS + mapc_peer_position * (cts_duration + SIFS);
+	// Only the AP targeted by the ICF answers (mapc_target_ap_id), so its ICR always
+	// follows the ICF after SIFS: the coordinator's ICR timeout allows no later answer.
+	// (A position-based stagger, SIFS + pos * (ICR + SIFS), is only needed if several
+	// APs answer the same ICF.)
+	double sifs_delay = SIFS;
 	time_to_trigger = SimTime() + sifs_delay;
 	trigger_SIFS.Set(FixTimeOffset(time_to_trigger, 13, 12));
 
@@ -2063,6 +2147,10 @@ void Node :: HandleFinishTX_StateRxIcr(const Notification &notification) {
 	mapc_peer_traffic_type = notification.mapc_traffic_type;
 	// Save coordinated AP's requested duration for TXOP negotiation in ProceedAfterIcr
 	mapc_icr_requested_duration = notification.tx_info.mapc_allocated_data_duration;
+	// The TF (Co-BF/Co-SR) or the coordinator's DATA (Co-TDMA, Co-SR fallback, solo)
+	// follows the ICR after SIFS. (After an ICR timeout, ProceedAfterIcr is called
+	// without it: the medium has already been idle for longer than SIFS.)
+	mapc_sifs_start = TRUE;
 	ProceedAfterIcr();
 }
 
@@ -2139,27 +2227,11 @@ static double CoSRTernarySearch(double h_AA, double h_AB, double h_BA, double h_
 }
 
 /**
- * CoSRDiscreteRateProxy: real MCS/rate lookup, mirroring SelectMCSResponse and Mcs_array
+ * CoSRDiscreteRateProxy: real MCS/rate lookup, with the same RSSI -> MCS table as
+ * SelectMCSResponse (SelectMcsFromRssi) and Mcs_array
  */
 static double CoSRDiscreteRateProxy(double pw_received_pW, int num_channels_ix) {
-	static const int N_THRESHOLDS = 13;
-	static const double MCS_THRESHOLDS[N_THRESHOLDS] = {
-		-79, -77, -74, -70, -66, -65, -64, -59, -57, -54, -52, -48, -46
-	};
-	static const int MCS_VALUES[N_THRESHOLDS + 1] = {
-		MODULATION_BPSK_1_2, MODULATION_QPSK_1_2, MODULATION_QPSK_3_4,
-		MODULATION_16QAM_1_2, MODULATION_16QAM_3_4, MODULATION_64QAM_2_3,
-		MODULATION_64QAM_3_4, MODULATION_64QAM_5_6, MODULATION_256QAM_3_4,
-		MODULATION_256QAM_5_6, MODULATION_1024QAM_3_4, MODULATION_1024QAM_5_6,
-		MODULATION_4096QAM_3_4, MODULATION_4096QAM_5_6
-	};
-	double pw_rx_dbm = ConvertPower(PW_TO_DBM, pw_received_pW);
-	double offset = num_channels_ix * 3.0;
-	int ix;
-	for (ix = 0; ix < N_THRESHOLDS; ++ix) {
-		if (pw_rx_dbm < MCS_THRESHOLDS[ix] + offset) break;
-	}
-	int mcs = MCS_VALUES[ix];
+	int mcs = SelectMcsFromRssi(ConvertPower(PW_TO_DBM, pw_received_pW), num_channels_ix);
 	return Mcs_array::modulation_bits[mcs - 1] * Mcs_array::coding_rates[mcs - 1];
 }
 
@@ -2340,8 +2412,9 @@ void Node :: ProceedAfterIcr() {
 			int _n_active = 1 + (_will_share ? 1 : 0);
 			mapc_txop_per_ap_data_duration = mapc_txop_data_budget / _n_active;
 			if (_n_active > 1) {
-				double exchange_overhead = 2.0 * rts_duration + cts_duration
-					+ 2.0 * ack_duration + 4.0 * SIFS;
+				// See the overhead comment in the TXOP_SPLIT_REMAINDER branch below
+				double exchange_overhead = 2.0 * rts_duration + 2.0 * cts_duration
+					+ 2.0 * ack_duration + 5.0 * SIFS;
 				double per_ap_txop_limit = (IEEE_AX_MAX_PPDU_DURATION - exchange_overhead) / (double) _n_active;
 				if (per_ap_txop_limit < 0.0) per_ap_txop_limit = 0.0;
 				if (mapc_txop_per_ap_data_duration > per_ap_txop_limit)
@@ -2364,12 +2437,12 @@ void Node :: ProceedAfterIcr() {
 			double _own_txop_limit = ComputeTxopLimit(current_traffic_type, node_params.edca_param_set);
 			double _ceiling = (_own_txop_limit > 0.0) ? _own_txop_limit : IEEE_AX_MAX_PPDU_DURATION;
 			if (_ceiling > IEEE_AX_MAX_PPDU_DURATION) _ceiling = IEEE_AX_MAX_PPDU_DURATION;
-			// Overhead when sharing (ICF+SIFS+ICR+ACK_A+SIFS+SIFS+MU-RTS+ACK_B+SIFS+SIFS):
-			//   = 2*rts_duration + cts_duration + 2*ack_duration + 4*SIFS
+			// Overhead when sharing (ICF+SIFS+ICR+ACK_A+SIFS+SIFS+MU-RTS+SIFS+CTS+ACK_B+SIFS+SIFS):
+			//   = 2*rts_duration + 2*cts_duration + 2*ack_duration + 5*SIFS
 			// When not sharing (no MU-RTS slot): just the coordinator's own DATA/ACK.
 			if (_will_share) {
-				double exchange_overhead = 2.0 * rts_duration + cts_duration
-					+ 2.0 * ack_duration + 4.0 * SIFS;
+				double exchange_overhead = 2.0 * rts_duration + 2.0 * cts_duration
+					+ 2.0 * ack_duration + 5.0 * SIFS;
 				_ceiling -= exchange_overhead;
 				if (_ceiling < 0.0) _ceiling = 0.0;
 			}
@@ -2450,6 +2523,12 @@ void Node :: ProceedAfterIcr() {
 			node_stats.total_mapc_data_duration_shared += data_duration;
 			current_tx_duration = rts_duration;
 
+			// NAV of the rest of the round, from the TF start (current_nav_time still held
+			// the ICF's NAV, which counts from the ICF start)
+			current_nav_time = ComputeNavTime(STATE_TX_TF, rts_duration, cts_duration,
+				mapc_agreed_data_duration, ack_duration, SIFS);
+			current_nav_time = FixTimeOffset(current_nav_time, 13, 12);
+
 			// TF is a control frame; data buffer is managed at DATA preparation phase
 			tf_notification = GenerateNotification(PACKET_TYPE_TF, NODE_ID_MAPC_BROADCAST,
 				last_packet_generated_id, limited_num_packets_aggregated,
@@ -2460,22 +2539,75 @@ void Node :: ProceedAfterIcr() {
 			tf_notification.tx_info.mapc_allocated_data_duration = mapc_agreed_data_duration;
 
 			sr_state.flag_change_in_tx_power = FALSE;
+			time_rand_value = 0;	// no tie-breaking offset (the TF is sent SIFS after the ICR, if mapc_sifs_start)
 			ScheduleTransmission(PACKET_TYPE_TF);
 		}
 	}
 }
 
 /**
- * HandleFinishTX_StateRxMuRts: coordinated AP (Co-TDMA) received MU-RTS/TXS, starts DATA
+ * HandleFinishTX_StateRxMuRts: coordinated AP (Co-TDMA) received MU-RTS/TXS. It answers
+ * with a CTS (PACKET_TYPE_CTS_MAPC) after SIFS, if the medium is idle (same CCA check as
+ * the CTS after an RTS); the DATA of its slot follows the CTS after SIFS (StartTxsSlotData).
+ * If the medium is busy, no CTS is sent: the coordinator times out and keeps the TXOP.
  */
 void Node :: HandleFinishTX_StateRxMuRts(const Notification &notification) {
 	if (notification.packet_type != PACKET_TYPE_MU_RTS_TXS
 			|| notification.destination_id != node_params.node_id) return;
 
-	LOGS(node_params.save_node_logs, node_logger.file,
-		"%.15f;N%d;S%d;%s;%s MU-RTS/TXS done, starting DATA exchange\n",
-		SimTime(), node_params.node_id, node_state, LOG_E14, LOG_LVL3);
+	// Apply per-AP duration allocation from coordinator's MU-RTS
+	mapc_txop_per_ap_data_duration = notification.tx_info.mapc_allocated_data_duration;
+	if (mapc_txop_per_ap_data_duration > IEEE_AX_MAX_PPDU_DURATION)
+		mapc_txop_per_ap_data_duration = IEEE_AX_MAX_PPDU_DURATION;
+	++node_stats.num_mu_rts_rx;
+	node_stats.total_mapc_data_duration_allocated += mapc_txop_per_ap_data_duration;
 
+	// CCA check on the MU-RTS channels before answering (as RTS -> CTS)
+	current_left_channel  = notification.left_channel;
+	current_right_channel = notification.right_channel;
+	GetChannelOccupancyByCCA(node_params.current_primary_channel, node_params.pifs_activated,
+		channels_free, current_left_channel, current_right_channel,
+		&channel_power, current_pd, timestamp_channel_becomes_free, SimTime(), PIFS);
+	GetTxChannels(channels_for_tx, node_params.current_dcb_policy, channels_free,
+		current_left_channel, current_right_channel, node_params.current_primary_channel,
+		NUM_CHANNELS_KOMONDOR, &channel_power, channel_aggregation_cca_model, NULL);
+	if (channels_for_tx[0] == TX_NOT_POSSIBLE) {
+		LOGS(node_params.save_node_logs, node_logger.file,
+			"%.15f;N%d;S%d;%s;%s MU-RTS/TXS done, but the medium is busy: no CTS\n",
+			SimTime(), node_params.node_id, node_state, LOG_E14, LOG_LVL3);
+		RestartNode(TRUE);
+		return;
+	}
+	current_left_channel  = GetFirstOrLastTrueElemOfArray(FIRST_TRUE_IN_ARRAY,
+		channels_for_tx, NUM_CHANNELS_KOMONDOR);
+	current_right_channel = GetFirstOrLastTrueElemOfArray(LAST_TRUE_IN_ARRAY,
+		channels_for_tx, NUM_CHANNELS_KOMONDOR);
+
+	current_destination_id = notification.source_id;
+	node_state             = STATE_TX_CTS_MAPC;
+	current_tx_duration    = cts_duration;
+	// Like every nav_time, counted from the CTS's own start: CTS + SIFS + DATA + SIFS + ACK
+	current_nav_time = cts_duration + SIFS + mapc_txop_per_ap_data_duration + SIFS + ack_duration;
+	cts_mapc_notification = GenerateNotification(PACKET_TYPE_CTS_MAPC, notification.source_id,
+		notification.packet_id, notification.tx_info.num_packets_aggregated,
+		notification.timestamp_generated, current_tx_duration);
+	cts_mapc_notification.mapc_group_id = notification.mapc_group_id;
+	cts_mapc_notification.tx_duration   = current_tx_duration;
+	++node_stats.num_cts_mapc_tx;
+
+	time_to_trigger = SimTime() + SIFS;
+	trigger_SIFS.Set(FixTimeOffset(time_to_trigger, 13, 12));
+	LOGS(node_params.save_node_logs, node_logger.file,
+		"%.15f;N%d;S%d;%s;%s MU-RTS/TXS done (slot of %.9f s), sending CTS to N%d after SIFS\n",
+		SimTime(), node_params.node_id, node_state, LOG_E14, LOG_LVL3,
+		mapc_txop_per_ap_data_duration, current_destination_id);
+}
+
+/**
+ * StartTxsSlotData: coordinated AP (Co-TDMA) starts the DATA of its shared slot, SIFS
+ * after the CTS that answered the MU-RTS/TXS.
+ */
+void Node :: StartTxsSlotData() {
 	// Coordinated AP uses 2-way DATA/ACK for its TDMA slot
 	exchange_sequence = IEEE_802_11_NO_RTS_CTS;
 	SelectDestination();
@@ -2511,13 +2643,24 @@ void Node :: HandleFinishTX_StateRxMuRts(const Notification &notification) {
 			RequestMCS();
 		}
 	}
-	// Apply per-AP duration allocation from coordinator's MU-RTS
-	mapc_txop_per_ap_data_duration = notification.tx_info.mapc_allocated_data_duration;
-	if (mapc_txop_per_ap_data_duration > IEEE_AX_MAX_PPDU_DURATION)
-		mapc_txop_per_ap_data_duration = IEEE_AX_MAX_PPDU_DURATION;
-	++node_stats.num_mu_rts_rx;
-	node_stats.total_mapc_data_duration_allocated += mapc_txop_per_ap_data_duration;
+	mapc_sifs_start = TRUE;		// DATA follows the CTS after SIFS
 	PrepareNewTransmission();
+}
+
+/**
+ * HandleFinishTX_StateRxCtsMapc: coordinator (Co-TDMA) received the CTS answering its
+ * MU-RTS/TXS: the slot now belongs to the coordinated AP.
+ */
+void Node :: HandleFinishTX_StateRxCtsMapc(const Notification &notification) {
+	if (notification.packet_type != PACKET_TYPE_CTS_MAPC
+			|| notification.destination_id != node_params.node_id
+			|| notification.source_id != incoming_notification.source_id) return;
+	++node_stats.num_cts_mapc_rx;
+	LOGS(node_params.save_node_logs, node_logger.file,
+		"%.15f;N%d;S%d;%s;%s CTS received from N%d: TXOP shared. Advancing round-robin and restarting.\n",
+		SimTime(), node_params.node_id, node_state, LOG_E14, LOG_LVL2, notification.source_id);
+	++mapc_current_peer_idx;
+	RestartNode(FALSE);
 }
 
 /**
@@ -2581,6 +2724,7 @@ void Node :: HandleFinishTX_StateRxTf(const Notification &notification) {
 		mapc_txop_per_ap_data_duration = IEEE_AX_MAX_PPDU_DURATION;
 	++node_stats.num_tf_rx;
 	node_stats.total_mapc_data_duration_allocated += mapc_txop_per_ap_data_duration;
+	mapc_sifs_start = TRUE;		// DATA follows the TF after SIFS, simultaneously with the coordinator
 	PrepareNewTransmission();
 }
 

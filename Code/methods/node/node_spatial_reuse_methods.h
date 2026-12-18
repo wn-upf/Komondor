@@ -175,62 +175,66 @@ void Node :: ComputeNavCollisions(const Notification &notification,
 
 /**
  * While in STATE_NAV, attempt to identify (or cancel) an SR TXOP for the incoming frame.
- * If no SR TXOP is found, also refreshes the inter-BSS or intra-BSS NAV trigger.
+ * If no SR TXOP is found, extends the inter-BSS or intra-BSS NAV when the frame's NAV
+ * ends later than the current one (a NAV is only ever extended here, never shortened).
  * @param "notification" [type const Notification&]: incoming TX notification
  * @param "loss_reason"  [type int]: current packet loss result (read-only here)
  */
 void Node :: DetectSRTXOPInNavState(const Notification &notification, int loss_reason) {
-	// Check if the packet could have been decoded with SR pd
-	// This allows transmitting once the NAV is over
-	int loss_reason_sr (1);
-	int power_condition_sr (1);
-	if (sr_state.spatial_reuse_enabled && sr_state.type_last_sensed_packet != INTRA_BSS_FRAME && node_is_transmitter) { 	// Check for TXOP
+
+	// SR TXOP: only an inter-BSS frame, heard by a transmitter with SR enabled, that is
+	// below the OBSS PD threshold but above the default PD. (Before, the check started
+	// from "opportunity found" values, so every frame for which it did not run, e.g.
+	// with SR disabled or an intra-BSS frame, reported "TXOP detected" and skipped the
+	// NAV update below.)
+	if (sr_state.spatial_reuse_enabled && sr_state.type_last_sensed_packet != INTRA_BSS_FRAME
+			&& node_is_transmitter) {
 		double power_interference (power_received_per_node[notification.source_id]);
 		// SR TXOP: use direct power comparison (consistent units, pW) matching TryIdentifySRTXOP.
-		// loss_reason_sr signals "SR opportunity" when the frame is below the SR threshold.
-		loss_reason_sr = IdentifySpatialReuseOpportunity(power_interference, sr_state.potential_obss_pd_threshold)
-			? PACKET_LOST_LOW_SIGNAL : PACKET_NOT_LOST;
+		int sr_opportunity = IdentifySpatialReuseOpportunity(power_interference, sr_state.potential_obss_pd_threshold);
 		// Require the frame to also be above the default pd (channel is busy from legacy perspective).
-		power_condition_sr = (power_interference >= current_pd);
-	}
-	if (loss_reason_sr != PACKET_NOT_LOST && power_condition_sr) {
-		sr_state.txop_sr_identified = TRUE;	// TXOP identified!
-		sr_state.next_pd_spatial_reuse = sr_state.potential_obss_pd_threshold;	// Update the pd
-		if (sr_state.spatial_reuse_enabled) {
+		int power_condition_sr = (power_interference >= current_pd);
+		if (sr_opportunity && power_condition_sr) {
+			sr_state.txop_sr_identified = TRUE;	// TXOP identified!
+			sr_state.next_pd_spatial_reuse = sr_state.potential_obss_pd_threshold;	// Update the pd
 			sr_state.next_tx_power_limit = ApplyTxPowerRestriction(sr_state.potential_obss_pd_threshold, current_tx_power);
 			time_to_trigger = SimTime() + notification.tx_info.nav_time;
 			txop_sr_end.Set(FixTimeOffset(time_to_trigger,13,12));
+			LOGS(node_params.save_node_logs, node_logger.file,
+				"%.15f;N%d;S%d;%s;%s SR TXOP detected while being in NAV state\n",
+				SimTime(), node_params.node_id, node_state, LOG_D08, LOG_LVL3);
+			return;
+		}
+	}
+
+	if (loss_reason == PACKET_NOT_LOST && sr_state.txop_sr_identified) sr_state.txop_sr_identified = FALSE; // Cancel SR TXOP!
+
+	// NAV update (IEEE 802.11 virtual CS: the NAV is updated when a received frame's
+	// Duration ends later than the current NAV). Same end as when the NAV is first set
+	// on entering STATE_NAV: start + nav_time - TIME_OUT_EXTRA_TIME. Before, the absolute
+	// expiry time of the trigger was compared with the relative nav_time, so in practice
+	// the NAV was never extended.
+	int inter_bss = sr_state.spatial_reuse_enabled && sr_state.type_last_sensed_packet != INTRA_BSS_FRAME;
+	int nav_active = inter_bss ? trigger_inter_bss_NAV_timeout.Active() : trigger_NAV_timeout.Active();
+	double old_nav_end = !nav_active ? SimTime()
+		: (inter_bss ? trigger_inter_bss_NAV_timeout.GetTime() : trigger_NAV_timeout.GetTime());
+	// Only a real extension counts: a frame whose NAV ends at the same instant as the
+	// current one (e.g., the ACK closing the exchange that set the NAV) differs only by
+	// rounding, and re-arming the timer for it would just reorder simultaneous events.
+	double new_nav_end = FixTimeOffset(SimTime() + notification.tx_info.nav_time - TIME_OUT_EXTRA_TIME, 13, 12);
+	if (notification.tx_info.nav_time > 0
+			&& (!nav_active || new_nav_end > old_nav_end + MAX_DIFFERENCE_SAME_TIME)) {
+		nav_notification = notification;	// the frame that now defines the NAV
+		if (inter_bss) {
+			trigger_inter_bss_NAV_timeout.Set(new_nav_end);
+		} else {
+			trigger_NAV_timeout.Set(new_nav_end);
 		}
 		LOGS(node_params.save_node_logs, node_logger.file,
-			"%.15f;N%d;S%d;%s;%s TXOP detected while being in NAV state\n",
-			SimTime(), node_params.node_id, node_state, LOG_D08, LOG_LVL3);
-	} else {
-		if (loss_reason == PACKET_NOT_LOST && sr_state.txop_sr_identified) sr_state.txop_sr_identified = FALSE; // Cancel SR TXOP!
-		if (sr_state.spatial_reuse_enabled && sr_state.type_last_sensed_packet != INTRA_BSS_FRAME) { // Update inter-BSS NAV trigger
-			nav_notification = notification;
-			if(trigger_inter_bss_NAV_timeout.GetTime() < notification.tx_info.nav_time) {
-				time_to_trigger = SimTime() +  notification.tx_info.nav_time + TIME_OUT_EXTRA_TIME;
-				trigger_inter_bss_NAV_timeout.Set(FixTimeOffset(time_to_trigger,13,12));
-				LOGS(node_params.save_node_logs, node_logger.file,
-					"%.15f;N%d;S%d;%s;%s Updating inter-BSS NAV timeout to the more restrictive one: From %.12f to %.12f\n",
-					SimTime(), node_params.node_id, node_state, LOG_D07, LOG_LVL4,
-					trigger_inter_bss_NAV_timeout.GetTime(), time_to_trigger);
-			}
-		} else {	// Update NAV trigger
-			nav_notification = notification;
-			if(trigger_NAV_timeout.GetTime() < notification.tx_info.nav_time) {
-				time_to_trigger = SimTime() +  notification.tx_info.nav_time + TIME_OUT_EXTRA_TIME;
-				trigger_NAV_timeout.Set(FixTimeOffset(time_to_trigger,13,12));
-				LOGS(node_params.save_node_logs, node_logger.file,
-					"%.15f;N%d;S%d;%s;%s Updating NAV timeout to the more restrictive one: From %.12f to %.12f\n",
-					SimTime(), node_params.node_id, node_state, LOG_D07, LOG_LVL4,
-					trigger_NAV_timeout.GetTime(), time_to_trigger);
-			}
-		}
-		LOGS(node_params.save_node_logs, node_logger.file,
-			"%.15f;N%d;S%d;%s;%s New RTS/CTS arrived from (N%d). Setting NAV to new value %.18f\n",
+			"%.15f;N%d;S%d;%s;%s %s NAV extended by frame type %d from N%d: from %.12f to %.12f\n",
 			SimTime(), node_params.node_id, node_state, LOG_D07, LOG_LVL3,
-			notification.source_id, trigger_NAV_timeout.GetTime());
+			inter_bss ? "Inter-BSS" : (sr_state.spatial_reuse_enabled ? "Intra-BSS" : "The"), notification.packet_type, notification.source_id,
+			old_nav_end, new_nav_end);
 	}
 }
 

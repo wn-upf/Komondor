@@ -11,7 +11,8 @@
 #   Part 4: Spatial-reuse scenarios (SR on/off)
 #
 # Expected values come from the pre-refactor baseline captured in
-# input/script_regression_validation_scenarios.sh.
+# input/script_regression_validation_scenarios.sh, except 2a_agg and 2b_agg
+# (updated in Dec 2026, see the note at values_complex).
 
 set -euo pipefail
 
@@ -45,10 +46,15 @@ labels_basic=("1a_no_agg" "1a_agg" "1b_no_agg" "1b_agg")
 # Complex scenarios: WLAN-A/B/C throughput (Mbps), 8 rows × 3 cols
 # Row order: 2a_no_agg  2a_agg  2b_no_agg  2b_agg  2c_no_agg  2c_agg  2d_no_agg  2d_agg
 declare -A values_complex
+# Dec 2026: 2a_agg (was 49.95/49.45/49.64) and 2b_agg (was 131.04/1.19/131.05)
+# updated after fixing the NAV update of a node already in NAV (DetectSRTXOPInNavState):
+# a frame announcing a longer reservation (e.g., the RTS of the other side, heard by the
+# AP in the middle of 2b) now extends the NAV, as in IEEE 802.11. The old baseline was
+# captured with a comparison that never extended it.
 values_complex[0,0]=10.06;  values_complex[0,1]=10.05;  values_complex[0,2]=10.04
-values_complex[1,0]=49.95;  values_complex[1,1]=49.45;  values_complex[1,2]=49.64
+values_complex[1,0]=49.27;  values_complex[1,1]=49.76;  values_complex[1,2]=50.01
 values_complex[2,0]=21.69;  values_complex[2,1]=3.50;   values_complex[2,2]=21.69
-values_complex[3,0]=131.04; values_complex[3,1]=1.19;   values_complex[3,2]=131.05
+values_complex[3,0]=129.58; values_complex[3,1]=2.85;   values_complex[3,2]=129.66
 values_complex[4,0]=24.31;  values_complex[4,1]=18.46;  values_complex[4,2]=24.30
 values_complex[5,0]=132.08; values_complex[5,1]=65.02;  values_complex[5,2]=132.10
 values_complex[6,0]=24.31;  values_complex[6,1]=24.30;  values_complex[6,2]=24.31
