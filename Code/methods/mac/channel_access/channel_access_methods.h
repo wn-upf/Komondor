@@ -79,6 +79,38 @@ struct ChannelAccessPolicy {
 };
 
 /**
+ * MaskSecondariesNotIdleForPifs — PIFS rule for channel bonding / puncturing.
+ *
+ * 802.11 allows a secondary 20 MHz channel in a TXOP only if it was idle during the
+ * PIFS before the TXOP starts. With PIFS active, channels_free[] (filled by
+ * GetChannelOccupancyByCCA) already holds that test for each secondary. Copy the
+ * channel power into masked_power and set every secondary that is not free there to
+ * 0 dBm, so that the channel selectors, which only read power, treat it as busy (the
+ * DCB policy then narrows the bandwidth; puncturing punctures it).
+ * Note: the idle-for-PIFS test uses the PD (current_pd), not the secondary CCA threshold.
+ * Returns TRUE if masked_power must be used instead of the original channel power.
+ */
+static int MaskSecondariesNotIdleForPifs(
+		int    pifs_activated,
+		int    primary_channel,
+		int    min_channel_allowed,
+		int    max_channel_allowed,
+		const int *channels_free,
+		double **channel_power,
+		double *masked_power)
+{
+	if (!pifs_activated) return FALSE;
+	for (int c = 0; c < NUM_CHANNELS_KOMONDOR; ++c) {
+		masked_power[c] = (*channel_power)[c];
+		if (c != primary_channel && c >= min_channel_allowed && c <= max_channel_allowed
+				&& channels_free[c] != CHANNEL_FREE) {
+			masked_power[c] = ConvertPower(DBM_TO_PW, 0);	// busy at any CCA threshold
+		}
+	}
+	return TRUE;
+}
+
+/**
  * CSMA_CA_CheckAndSelectChannels — default policy implementation.
  *
  * Performs standard 802.11 CCA: marks channels whose received power is below
@@ -111,10 +143,17 @@ static void CSMA_CA_CheckAndSelectChannels(
 		channel_power, pd,
 		timestamp_channel_becomes_free, sim_time, pifs);
 
+	// PIFS rule: secondaries not idle during the PIFS before the TXOP cannot be bonded
+	double masked_power[NUM_CHANNELS_KOMONDOR];
+	double *masked_power_ptr = masked_power;
+	double **power_for_selection = MaskSecondariesNotIdleForPifs(pifs_activated, primary_channel,
+		min_channel_allowed, max_channel_allowed, channels_free, channel_power, masked_power)
+		? &masked_power_ptr : channel_power;
+
 	GetTxChannels(
 		channels_for_tx, dcb_policy, channels_free,
 		min_channel_allowed, max_channel_allowed, primary_channel,
-		num_channels_komondor, channel_power, channel_aggregation_cca_model,
+		num_channels_komondor, power_for_selection, channel_aggregation_cca_model,
 		NULL);
 }
 
@@ -143,19 +182,26 @@ static void PP_CheckAndSelectChannels(
 		int   *channels_for_tx,
 		int   *punctured_bitmap_out)
 {
-	// Populate channels_free[] for logging (primary-CCA based).
+	// Populate channels_free[] (logging, and the PIFS rule below when PIFS is active).
 	GetChannelOccupancyByCCA(
 		primary_channel, pifs_activated, channels_free,
 		min_channel_allowed, max_channel_allowed,
 		channel_power, pd,
 		timestamp_channel_becomes_free, sim_time, pifs);
 
+	// PIFS rule: secondaries not idle during the PIFS before the TXOP are punctured
+	double masked_power[NUM_CHANNELS_KOMONDOR];
+	double *masked_power_ptr = masked_power;
+	double **power_for_selection = MaskSecondariesNotIdleForPifs(pifs_activated, primary_channel,
+		min_channel_allowed, max_channel_allowed, channels_free, channel_power, masked_power)
+		? &masked_power_ptr : channel_power;
+
 	// Preamble puncturing channel selection: active channels set TRUE, punctured channels FALSE.
 	int bitmap = 0;
 	GetTxChannelsByPP(
 		channels_for_tx, &bitmap,
 		min_channel_allowed, max_channel_allowed, primary_channel,
-		channel_power);
+		power_for_selection);
 
 	if (punctured_bitmap_out) *punctured_bitmap_out = bitmap;
 }
