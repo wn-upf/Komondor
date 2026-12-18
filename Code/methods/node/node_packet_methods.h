@@ -750,11 +750,9 @@ void Node :: PrepareNewTransmission() {
 	// Identify the channel range to TX in depending on the channel bonding scheme and free channels
 	int ix_mcs_per_node (current_destination_id - wlan.list_sta_id[0]);
 
-	// Get the transmission channels
-	current_left_channel = GetFirstOrLastTrueElemOfArray(FIRST_TRUE_IN_ARRAY,
-		channels_for_tx, NUM_CHANNELS_KOMONDOR);
-	current_right_channel = GetFirstOrLastTrueElemOfArray(LAST_TRUE_IN_ARRAY,
-		channels_for_tx, NUM_CHANNELS_KOMONDOR);
+	// Get the transmission channels (with puncturing, the whole PP block, punctured edges included)
+	GetTxRangeWithPuncturing(channels_for_tx, pp_punctured_bitmap,
+		&current_left_channel, &current_right_channel);
 
 	LOGS(node_params.save_node_logs,node_logger.file,
 		"%.15f;N%d;S%d;%s;%s Transmission is possible in range: %d - %d\n",
@@ -2052,19 +2050,18 @@ void Node :: HandleFinishTX_StateRxIcf(const Notification &notification) {
 		channels_free, current_left_channel, current_right_channel,
 		&channel_power, current_pd, timestamp_channel_becomes_free, SimTime(), PIFS);
 
+	int resp_punctured_bitmap = 0;	// Preamble puncturing: channels punctured in this response
 	GetTxChannels(channels_for_tx, node_params.current_dcb_policy, channels_free,
 		current_left_channel, current_right_channel, node_params.current_primary_channel,
-		NUM_CHANNELS_KOMONDOR, &channel_power, channel_aggregation_cca_model, NULL);
+		NUM_CHANNELS_KOMONDOR, &channel_power, channel_aggregation_cca_model, &resp_punctured_bitmap);
 
 	if (channels_for_tx[0] == TX_NOT_POSSIBLE) {
 		RestartNode(TRUE);
 		return;
 	}
 
-	current_left_channel  = GetFirstOrLastTrueElemOfArray(FIRST_TRUE_IN_ARRAY,
-		channels_for_tx, NUM_CHANNELS_KOMONDOR);
-	current_right_channel = GetFirstOrLastTrueElemOfArray(LAST_TRUE_IN_ARRAY,
-		channels_for_tx, NUM_CHANNELS_KOMONDOR);
+	GetTxRangeWithPuncturing(channels_for_tx, resp_punctured_bitmap,
+		&current_left_channel, &current_right_channel);
 
 	current_destination_id = coordinator_ap_id;
 	node_state             = STATE_TX_ICR;
@@ -2089,7 +2086,9 @@ void Node :: HandleFinishTX_StateRxIcf(const Notification &notification) {
 			double _bs = (double)GetNumberSubcarriers(current_right_channel - current_left_channel + 1)
 				* Mcs_array::modulation_bits[_mod - 1]
 				* Mcs_array::coding_rates[_mod - 1]
-				* (double)IEEE_AX_SU_SPATIAL_STREAMS;
+				* (double)IEEE_AX_SU_SPATIAL_STREAMS
+				* ((double)GetNumActiveChannels(resp_punctured_bitmap, current_left_channel, current_right_channel)
+				   / (double)(current_right_channel - current_left_channel + 1));
 			int _lnpa = (node_params.traffic_model == TRAFFIC_FULL_BUFFER_NO_DIFFERENTIATION)
 				? node_params.max_num_packets_aggregated
 				: ((buffer.QueueSize() < node_params.max_num_packets_aggregated)
@@ -2568,9 +2567,10 @@ void Node :: HandleFinishTX_StateRxMuRts(const Notification &notification) {
 	GetChannelOccupancyByCCA(node_params.current_primary_channel, node_params.pifs_activated,
 		channels_free, current_left_channel, current_right_channel,
 		&channel_power, current_pd, timestamp_channel_becomes_free, SimTime(), PIFS);
+	int resp_punctured_bitmap = 0;	// Preamble puncturing: channels punctured in this response
 	GetTxChannels(channels_for_tx, node_params.current_dcb_policy, channels_free,
 		current_left_channel, current_right_channel, node_params.current_primary_channel,
-		NUM_CHANNELS_KOMONDOR, &channel_power, channel_aggregation_cca_model, NULL);
+		NUM_CHANNELS_KOMONDOR, &channel_power, channel_aggregation_cca_model, &resp_punctured_bitmap);
 	if (channels_for_tx[0] == TX_NOT_POSSIBLE) {
 		LOGS(node_params.save_node_logs, node_logger.file,
 			"%.15f;N%d;S%d;%s;%s MU-RTS/TXS done, but the medium is busy: no CTS\n",
@@ -2578,10 +2578,8 @@ void Node :: HandleFinishTX_StateRxMuRts(const Notification &notification) {
 		RestartNode(TRUE);
 		return;
 	}
-	current_left_channel  = GetFirstOrLastTrueElemOfArray(FIRST_TRUE_IN_ARRAY,
-		channels_for_tx, NUM_CHANNELS_KOMONDOR);
-	current_right_channel = GetFirstOrLastTrueElemOfArray(LAST_TRUE_IN_ARRAY,
-		channels_for_tx, NUM_CHANNELS_KOMONDOR);
+	GetTxRangeWithPuncturing(channels_for_tx, resp_punctured_bitmap,
+		&current_left_channel, &current_right_channel);
 
 	current_destination_id = notification.source_id;
 	node_state             = STATE_TX_CTS_MAPC;

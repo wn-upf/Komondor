@@ -2632,9 +2632,11 @@ void Node :: InportSomeNodeFinishTX(Notification &notification){
 						PrintOrWriteChannelsFree(WRITE_LOG, node_params.save_node_logs, node_params.print_node_logs, node_logger,
 							channels_free);
 
+						int cts_punctured_bitmap = 0;	// Preamble puncturing: channels punctured in the CTS decision
 						GetTxChannels(channels_for_tx, node_params.current_dcb_policy, channels_free,
 								current_left_channel, current_right_channel, node_params.current_primary_channel,
-								NUM_CHANNELS_KOMONDOR, &cts_cca_power_ptr, channel_aggregation_cca_model, NULL);
+								NUM_CHANNELS_KOMONDOR, &cts_cca_power_ptr, channel_aggregation_cca_model,
+								&cts_punctured_bitmap);
 						
 						LOGS(node_params.save_node_logs,node_logger.file, "%.15f;N%d;S%d;%s;%s Channels for transmitting after RTS: ",
 								SimTime(), node_params.node_id, node_state, LOG_F02, LOG_LVL2);
@@ -2644,11 +2646,9 @@ void Node :: InportSomeNodeFinishTX(Notification &notification){
 
 						if(channels_for_tx[0] != TX_NOT_POSSIBLE){
 
-							// Get the transmission channels
-							current_left_channel = GetFirstOrLastTrueElemOfArray(FIRST_TRUE_IN_ARRAY,
-								channels_for_tx, NUM_CHANNELS_KOMONDOR);
-							current_right_channel = GetFirstOrLastTrueElemOfArray(LAST_TRUE_IN_ARRAY,
-								channels_for_tx, NUM_CHANNELS_KOMONDOR);
+							// Get the transmission channels (with puncturing, the whole PP block)
+							GetTxRangeWithPuncturing(channels_for_tx, cts_punctured_bitmap,
+								&current_left_channel, &current_right_channel);
 
 							CTS_transmission_possible = TRUE;
 
@@ -2670,11 +2670,13 @@ void Node :: InportSomeNodeFinishTX(Notification &notification){
 							current_destination_id = notification.source_id;
 							current_tx_duration = cts_duration;
 
-							// Compute the NAV time
+							// Compute the NAV time (punctured channels carry no data, as in PrepareNewTransmission)
 							bits_ofdm_sym =  GetNumberSubcarriers(current_right_channel - current_left_channel +1) *
 								Mcs_array::modulation_bits[notification.modulation_id-1] *
 								Mcs_array::coding_rates[notification.modulation_id-1] *
-								IEEE_AX_SU_SPATIAL_STREAMS;
+								IEEE_AX_SU_SPATIAL_STREAMS *
+								((double)GetNumActiveChannels(cts_punctured_bitmap, current_left_channel, current_right_channel)
+								/ (double)(current_right_channel - current_left_channel + 1));
 
 							ComputeFramesDuration(&rts_duration, &cts_duration, &data_duration, &ack_duration,
 								num_channels_tx, notification.modulation_id, notification.tx_info.num_packets_aggregated,
@@ -2768,11 +2770,13 @@ void Node :: InportSomeNodeFinishTX(Notification &notification){
 
 						node_state = STATE_TX_DATA;
 
-						// Compute the NAV time
+						// Compute the NAV time (punctured channels carry no data, as in PrepareNewTransmission)
 						bits_ofdm_sym =  GetNumberSubcarriers(current_right_channel - current_left_channel +1) *
 							Mcs_array::modulation_bits[notification.modulation_id-1] *
 							Mcs_array::coding_rates[notification.modulation_id-1] *
-							IEEE_AX_SU_SPATIAL_STREAMS;
+							IEEE_AX_SU_SPATIAL_STREAMS *
+							((double)GetNumActiveChannels(pp_punctured_bitmap, current_left_channel, current_right_channel)
+							/ (double)(current_right_channel - current_left_channel + 1));
 
 						ComputeFramesDuration(&rts_duration, &cts_duration, &data_duration, &ack_duration,
 							num_channels_tx, notification.modulation_id, notification.tx_info.num_packets_aggregated,

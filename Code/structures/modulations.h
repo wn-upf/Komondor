@@ -142,6 +142,17 @@ int GetNumberSubcarriers(int num_channels){
 			break;
 		}
 
+		// Non-power-of-2 widths (only CB_ALWAYS_MAX, which bonds every free channel next to
+		// the primary): subcarriers of the enclosing power-of-2 bandwidth, scaled by the
+		// fraction of its 20-MHz channels in use (as a punctured PPDU is rated).
+		case 3: case 5: case 6: case 7:
+		case 9: case 10: case 11: case 12: case 13: case 14: case 15:{
+			int enclosing = 1;
+			while (enclosing < num_channels) enclosing *= 2;
+			num_subcarriers = GetNumberSubcarriers(enclosing) * num_channels / enclosing;
+			break;
+		}
+
 		default:{
 			printf("ERROR: unsupported number of channels (%d)\n", num_channels);
 			exit(EXIT_FAILURE);

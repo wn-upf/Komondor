@@ -208,6 +208,13 @@ void Komondor::GenerateNodesByReadingInputFile(const char *nodes_filename) {
             tmp_nodes = strdup(line_nodes);
             node_container[node_ix].node_params.current_dcb_policy = atoi(GetField(tmp_nodes, IX_CHANNEL_BONDING_MODEL));
             free(tmp_nodes);
+            if (node_container[node_ix].node_params.current_dcb_policy < CB_ONLY_PRIMARY
+                    || node_container[node_ix].node_params.current_dcb_policy > CB_DSO_MAX_LOG2) {
+                printf("ERROR: node %d has an unknown channel bonding model (%d); valid models are %d to %d\n",
+                    node_ix, node_container[node_ix].node_params.current_dcb_policy,
+                    CB_ONLY_PRIMARY, CB_DSO_MAX_LOG2);
+                exit(EXIT_FAILURE);
+            }
 
             // Channels
             tmp_nodes = strdup(line_nodes);

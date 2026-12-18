@@ -87,6 +87,38 @@ static void SetChannelRangeForTx(int *channels_for_tx, int primary_channel, int 
 }
 
 /**
+ * Channel range [left, right] of a transmission. Without puncturing it is the span of
+ * the active channels. With preamble puncturing it is the whole block chosen by
+ * GetTxChannelsByPP, i.e. the active channels plus the punctured ones, so that a
+ * punctured edge channel stays inside the range (and the bandwidth stays a power of 2).
+ * @param "channels_for_tx"  [type int*]: TX channel boolean array (TRUE = active)
+ * @param "punctured_bitmap" [type int]:  bit c = 1 if channel c is punctured
+ * @param "left", "right"    [type int*]: channel range (output)
+ */
+static void GetTxRangeWithPuncturing(const int *channels_for_tx, int punctured_bitmap,
+		int *left, int *right) {
+	int l = -1, r = -1;
+	for (int c = 0; c < NUM_CHANNELS_KOMONDOR; ++c) {
+		if (channels_for_tx[c] == TRUE || (punctured_bitmap & (1 << c))) {
+			if (l < 0) l = c;
+			r = c;
+		}
+	}
+	*left  = (l < 0) ? 0 : l;
+	*right = (r < 0) ? 0 : r;
+}
+
+/**
+ * Number of non-punctured channels in [left, right].
+ */
+static int GetNumActiveChannels(int punctured_bitmap, int left, int right) {
+	int n = 0;
+	for (int c = left; c <= right; ++c)
+		if (!(punctured_bitmap & (1 << c))) ++n;
+	return (n > 0) ? n : 1;
+}
+
+/**
  * Identify the channels to TX using the 802.11ax CCA model (different CCA threshold per bandwidth).
  * Starting from the maximum allowed bandwidth, the function reduces bandwidth until all required
  * channels pass their respective CCA thresholds.
@@ -94,8 +126,9 @@ static void SetChannelRangeForTx(int *channels_for_tx, int primary_channel, int 
  * NOTE: case 8 intentionally falls through into case 4 to share the 80 MHz CCA logic.
  *
  * @param "channels_for_tx"       [type int*]:    TX channel boolean array (updated in place)
- * @param "channel_bonding_model" [type int]:     channel bonding model (only CB_ONLY_PRIMARY and
- *                                                CB_ALWAYS_MAX_LOG2 are handled here)
+ * @param "channel_bonding_model" [type int]:     channel bonding model (CB_ONLY_PRIMARY, CB_SCB,
+ *                                                CB_SCB_LOG2, CB_ALWAYS_MAX, CB_ALWAYS_MAX_LOG2 and
+ *                                                CB_PROB_UNIFORM_LOG2; PP is handled by GetTxChannelsByPP)
  * @param "min_channel_allowed"   [type int]:     leftmost allowed channel
  * @param "max_channel_allowed"   [type int]:     rightmost allowed channel
  * @param "primary_channel"       [type int]:     primary channel
@@ -138,6 +171,78 @@ void GetTxChannelsByChannelBondingCCA11ax(int *channels_for_tx, int channel_bond
 			} else {
 				channels_for_tx[0] = TX_NOT_POSSIBLE;
 			}
+			break;
+		}
+
+		// SCB log2: transmit only if ALL channels of the largest log2-aligned block that holds
+		// the primary (and fits in the allowed range) are free; otherwise back off again.
+		// Same thresholds as CB_SCB: -82 dBm on the primary, -72 dBm on the secondaries.
+		case CB_SCB_LOG2: {
+			int block_size = 1;
+			while (block_size * 2 <= num_channels_allowed) block_size *= 2;
+			int base = primary_channel;
+			while (block_size > 1) {
+				base = (primary_channel / block_size) * block_size;
+				if (base >= min_channel_allowed && base + block_size - 1 <= max_channel_allowed) break;
+				block_size /= 2;
+			}
+			if (block_size == 1) base = primary_channel;
+			int tx_possible = TRUE;
+			if ((*channel_power)[primary_channel] >= ConvertPower(DBM_TO_PW, CCA_PRIMARY_20MHZ)) {
+				tx_possible = FALSE;
+			} else {
+				for (int c = base; c < base + block_size; ++c) {
+					if (c == primary_channel) continue;
+					if ((*channel_power)[c] >= ConvertPower(DBM_TO_PW, CCA_SECONDARY_20MHZ)) {
+						tx_possible = FALSE;
+						break;
+					}
+				}
+			}
+			if (tx_possible) {
+				for (int c = base; c < base + block_size; ++c) channels_for_tx[c] = TRUE;
+			} else {
+				channels_for_tx[0] = TX_NOT_POSSIBLE;
+			}
+			break;
+		}
+
+		// Always-max (DCB): all the free channels contiguous to the primary, within the
+		// allowed range (the width need not be a power of 2). Primary at -82 dBm,
+		// secondaries at -72 dBm.
+		case CB_ALWAYS_MAX: {
+			if ((*channel_power)[primary_channel] >= ConvertPower(DBM_TO_PW, CCA_PRIMARY_20MHZ)) {
+				channels_for_tx[0] = TX_NOT_POSSIBLE;
+				break;
+			}
+			int left = primary_channel, right = primary_channel;
+			while (left - 1 >= min_channel_allowed
+					&& (*channel_power)[left - 1] < ConvertPower(DBM_TO_PW, CCA_SECONDARY_20MHZ))
+				--left;
+			while (right + 1 <= max_channel_allowed
+					&& (*channel_power)[right + 1] < ConvertPower(DBM_TO_PW, CCA_SECONDARY_20MHZ))
+				++right;
+			for (int c = left; c <= right; ++c) channels_for_tx[c] = TRUE;
+			break;
+		}
+
+		// Log2 probabilistic uniform: pick with the same probability any of the log2 widths
+		// (20, 40, 80... MHz) up to the widest one CB_ALWAYS_MAX_LOG2 finds available.
+		case CB_PROB_UNIFORM_LOG2: {
+			GetTxChannelsByChannelBondingCCA11ax(channels_for_tx, CB_ALWAYS_MAX_LOG2,
+				min_channel_allowed, max_channel_allowed, primary_channel, channel_power);
+			int max_width = 0;
+			for (int c = 0; c < NUM_CHANNELS_KOMONDOR; ++c)
+				if (channels_for_tx[c] == TRUE) ++max_width;
+			if (max_width <= 0) {
+				channels_for_tx[0] = TX_NOT_POSSIBLE;
+				break;
+			}
+			int num_widths = 1;
+			while ((1 << num_widths) <= max_width) ++num_widths;
+			int width = 1 << (rand() % num_widths);
+			for (int c = 0; c < NUM_CHANNELS_KOMONDOR; ++c) channels_for_tx[c] = FALSE;
+			SetChannelRangeForTx(channels_for_tx, primary_channel, width);
 			break;
 		}
 
