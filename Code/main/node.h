@@ -183,6 +183,8 @@ component Node : public TypeII{
 		void HandleStartTX_StateWaitIcr(const Notification &notification);
 		void HandleStartTX_StateWaitMuRts(const Notification &notification);
 		void HandleStartTX_StateWaitCtsMapc(const Notification &notification);
+		int  MapcControlFrameLost(const Notification &notification);
+		int  HandleMapcReceptionLost();
 		void HandleStartTX_StateWaitTf(const Notification &notification);
 
 		// InportSomeNodeFinishTX per-state handlers
@@ -226,11 +228,12 @@ component Node : public TypeII{
 		int  mapc_peer_icr_timed_out;			///> TRUE if the selected peer's ICR was never received (channel loss), forcing mapc_peer_has_data=FALSE in CtsTimeout() -- distinguishes a lost ICR from a genuine empty-queue report so denial stats aren't conflated
 		int  mapc_peer_rank_gap_exceeded;		///> Set by ProceedAfterIcr (Phase 2b): TRUE if the peer's AC rank gap exceeds COTDMA_PROPORTIONAL_MAX_RANK_GAP -- denied outright (zero overhead), read by the MU-RTS grant decision in node_fsm_methods.h
 		int  mapc_nav_slot_holder_id;			///> Third party in NAV: AP granted the Co-TDMA slot by the last MU-RTS/TXS heard (NODE_ID_NONE if none); its DATA truncates the NAV to the slot's real end
-		int  mapc_time_sharing_round;			///> TRUE during a Co-SR TXOP that fell back to time sharing (infeasible simultaneous TX): coordinator and peer follow the Co-TDMA DATA/ACK + MU-RTS/TXS rules. Set by ProceedAfterIcr (coordinator) / HandleStartTX_StateWaitTf (peer), cleared by RestartNode
+		int  mapc_time_sharing_round;			///> TRUE during a Co-SR TXOP that fell back to time sharing (infeasible simultaneous TX): coordinator and peer follow the Co-TDMA DATA/ACK + MU-RTS/TXS sequence. Set by ProceedAfterIcr (coordinator) / HandleStartTX_StateWaitTf (peer), cleared by RestartNode
 		int  nav_reset_ref_source;				///> NAV reset: source of the ICF / MU-RTS/TXS that set the NAV
 		int  nav_reset_ref_packet_id;			///> NAV reset: packet id of that frame
 		int  nav_reset_ref_type;				///> NAV reset: packet type of that frame
 		int  mapc_sifs_start;					///> TRUE: the next ScheduleTransmission starts the frame SIFS later and without the random tie-breaking offset. Set when a MAPC frame answers the end of another one: the coordinator's TF or DATA after the ICR, both APs' DATA after the TF, the coordinated AP's DATA after the MU-RTS/TXS. Cleared by ScheduleTransmission and RestartNode
+		double mapc_rx_end_time;				///> End of the MAPC control frame being received (ICR, MU-RTS/TXS, its CTS, TF): a reception lost on the way acts as that frame's timeout from then
 		double mapc_txop_data_budget;			///> Total DATA duration available for this TXOP (set at ICF time)
 		double mapc_txop_per_ap_data_duration;	///> Coordinator's OWN DATA allocation after TXOP split (set after ICR); may exceed the peer's share under Co-TDMA proportional sharing
 		double mapc_txop_peer_data_duration;	///> Co-TDMA (coordinator only): peer's DATA allocation, sent via MU-RTS -- equals mapc_txop_per_ap_data_duration for a same-or-better-priority peer (50/50), smaller for a lower-priority one (proportional share)
@@ -413,14 +416,34 @@ component Node : public TypeII{
 
 		// DSO (Dynamic Subband Operation)
 		int dso_enabled;				///> 1 = DSO post-backoff redirect enabled (mirrors node_params.dso_enabled)
-		int dso_channels_for_tx[NUM_CHANNELS_KOMONDOR]; ///> Secondary subband selected by GetTxChannelsByDSO
-		int dso_tx_flag;				///> 1 = valid DSO subband found
+		int dso_channels_for_tx[NUM_CHANNELS_KOMONDOR]; ///> DSO subband of the current DSO exchange: [0] = left, [1] = right
+		int dso_tx_flag;				///> 1 = the current TXOP is a DSO exchange
+		int dso_span_channels[NUM_CHANNELS_KOMONDOR];	///> AP: channels (non-punctured) of the DSO PPDUs, from P20 to the DSO subband
+		int dso_span_pp_bitmap;			///> AP: channels punctured in the DSO PPDUs
+		int dso_ap_on_subband;			///> AP: receiving on the DSO subband (from the ICF end to the end of the exchange)
+		int dso_ap_stored_primary;		///> AP: BSS primary, restored at the end of the DSO exchange
+		int icr_rx_decodable;			///> AP: the ICR (DSO or NPCA) being received can be decoded
+		std::map<int,double> dso_sta_available_at;	///> AP: per STA, time it is back on its primary subband (no DSO exchange to it before)
+		std::map<int,Notification> ongoing_tx_notification;	///> Notification of each transmission on the air (to rebuild power_received_per_node when the primary changes)
+		int dso_sta_on_subband;			///> STA: switched to its DSO subband
+		int dso_sta_stored_primary;		///> STA: BSS primary, restored by the DSO switch back
+		int dso_icf_decodable;			///> STA: the DSO ICF being received (dso_icf_packet_id) can be decoded
+		int dso_icf_packet_id;
 		int dso_rr_idx;					///> Round-robin index over wlan.list_sta_id[] for DSO STA selection
-		int    dso_dual_tx;				///> 1 = dual-subband DSO: primary-subband companion STA found
-		int    dso_primary_dest_id;		///> Destination STA for primary-subband DSO DATA
-		Notification dso_prim_data_notif; ///> DATA notification for primary-subband STA
-		int    dso_prim_data_left;		///> Left channel of primary STA's subband
-		int    dso_prim_data_right;		///> Right channel of primary STA's subband
+		// Multi-user DSO (AP): users of the current exchange
+		int dso_mu_active;				///> AP: the current DSO exchange is multi-user
+		int dso_mu_num_users;
+		int dso_mu_sta[MAX_DSO_MU_USERS];			///> STA of each user
+		int dso_mu_ru_left[MAX_DSO_MU_USERS];		///> RU of each user (20 MHz channels)
+		int dso_mu_ru_right[MAX_DSO_MU_USERS];
+		int dso_mu_on_dso_subband[MAX_DSO_MU_USERS];	///> 1 = RU on the STA's DSO subband (it switches)
+		int dso_mu_mcs[MAX_DSO_MU_USERS];			///> MCS on the RU
+		int dso_mu_num_packets[MAX_DSO_MU_USERS];	///> MPDUs planned for the user
+		int dso_mu_offset[MAX_DSO_MU_USERS];		///> Buffer index of the user's first MPDU (DATA)
+		double dso_mu_data_duration[MAX_DSO_MU_USERS];	///> Duration of the user's A-MPDU on its RU
+		int dso_mu_rx_state[MAX_DSO_MU_USERS];		///> ICR/BA reception state (DSO_MU_RX_*)
+		Notification dso_mu_rx_notification[MAX_DSO_MU_USERS];	///> ICR/BA of each user being received
+		int dso_sta_ru_moved;			///> STA: receiving on its RU within the primary subband (multi-user DSO); restored at the end of the exchange
 
 		// NPCA (Non-Primary Channel Access)
 		int    npca_enabled;
@@ -429,9 +452,11 @@ component Node : public TypeII{
 		int    npca_switching_delay_us;
 		int    npca_switch_back_delay_us;
 		int    npca_init_qsrc;
-		double npca_timer_duration;
 		int    npca_on_npca_channel;
 		int    npca_sta_on_npca_channel;
+		int    npca_txop_active;		///> NPCA ICF/ICR/DATA/ACK exchange in progress (AP from its ICF, STA from accepting it)
+		int    current_tx_attempt;			///> Number of the last transmission attempt (channel access) started; for the logs
+		double npca_obss_txop_end;		///> End of the OBSS PPDU/TXOP that triggered NPCA (NPCA_TIMER expires a switch back delay earlier)
 		int    npca_stored_backoff_counter;
 		int    npca_stored_cw;
 		int    npca_stored_primary_channel;
@@ -498,7 +523,7 @@ component Node : public TypeII{
 		Timer <trigger_t> trigger_recover_cts_timeout; 	// Trigger for waiting part of EIFS after CTS timeout detected
 		Timer <trigger_t> trigger_rho_measurement; 		// Trigger for periodically measuring the rho metric
 		Timer <trigger_t> txop_sr_end;					// Trigger to determine the duration of an identified SR-based opportunity
-		Timer <trigger_t> trigger_dso_icr_timeout;		// DSO: fires after SIFS+switch_time+ICR; AP switches to secondary subband
+		Timer <trigger_t> trigger_dso_switch_back;		// DSO STA: switch back to the primary subband
 		Timer <trigger_t> trigger_npca_switch;			// NPCA: fires after switching_delay
 		Timer <trigger_t> trigger_npca_timer;			// NPCA: NPCA_TIMER governs switch-back
 		Timer <trigger_t> trigger_npca_icr_timeout;		// NPCA: ICR wait timer
@@ -518,7 +543,7 @@ component Node : public TypeII{
 		inport inline void StartTransmission(trigger_t& t1);
 		inport inline void CallRestartSta(trigger_t& t1);
 		inport inline void CallSensing(trigger_t& t1);
-		inport inline void DsoIcrTimeout(trigger_t& t1);		// DSO: ICR received (timer-modelled); switch to secondary subband
+		inport inline void DsoSwitchBack(trigger_t& t1);		// DSO STA: back on the primary subband
 		inport inline void NpcaSwitchComplete(trigger_t& t1);	// NPCA: radio tuned to NPCA channel
 		inport inline void EndNpcaBackoff(trigger_t& t1);		// NPCA: EDCA backoff expired; transmit ICF
 		inport inline void NpcaIcrTimeout(trigger_t& t1);		// NPCA: ICR wait done; switch to DATA
@@ -529,7 +554,28 @@ component Node : public TypeII{
 		inport inline void SpatialReuseOpportunityEnds(trigger_t& t1);
 
 		// NPCA helper
-		void CheckAndArmNpcaSwitch();
+		void CheckAndArmNpcaSwitch(double obss_txop_end);
+		double NpcaDataDurationCap(double data_start_time, double ack_duration);
+		double NpcaTimerEnd();
+		void NpcaReturnToPrimary();		// NPCA: switch back to the BSS primary
+		void NpcaExchangeEnded();		// NPCA: end of an NPCA exchange (stay until NPCA_TIMER expires)
+		int  GetDsoSubband(int sta_min, int sta_max, int *sub_l, int *sub_r, int *span_l, int *span_r);
+		void DsoStaStartExchange(const Notification &notification);
+		void CheckIcrDecodable(const Notification &notification);
+		int DsoMuSchedule();
+		void DsoMuPrepareIcf();
+		void DsoMuPrepareData();
+		void DsoMuSetUserList(TxInfo &tx_info, int with_packets);
+		int LocalizeDsoMu(Notification &notification);
+		double DsoMuSinr(const Notification &notification, double *power_interest);
+		void DsoMuRxStart(const Notification &notification);
+		void DsoMuRxFinish(const Notification &notification);
+		void DsoMuResolveIcrs();
+		void DsoMuResolveAcks();
+		void SetPrimaryChannel(int primary_channel);
+		int  IsInterBssFrame(const Notification &notification);
+		void CheckNpcaTrigger(const Notification &notification);
+		void ResizeIcfPlannedPackets();
 
 		// Connect timers to methods
 		Node () {
@@ -551,7 +597,7 @@ component Node : public TypeII{
 			connect trigger_recover_cts_timeout.to_component,RecoverFromCtsTimeout;
 			connect trigger_rho_measurement.to_component,MeasureRho;
 			connect txop_sr_end.to_component,SpatialReuseOpportunityEnds;
-			connect trigger_dso_icr_timeout.to_component,DsoIcrTimeout;
+			connect trigger_dso_switch_back.to_component,DsoSwitchBack;
 			connect trigger_npca_switch.to_component,NpcaSwitchComplete;
 			connect trigger_npca_timer.to_component,NpcaSwitchBack;
 			connect trigger_npca_icr_timeout.to_component,NpcaIcrTimeout;
@@ -772,6 +818,7 @@ void Node :: InitializeVariables() {
 	nav_reset_ref_packet_id = -1;
 	nav_reset_ref_type = -1;
 	mapc_txop_data_budget            = 0.0;
+	mapc_rx_end_time                 = 0.0;
 	mapc_txop_per_ap_data_duration   = 0.0;
 	mapc_txop_peer_data_duration     = 0.0;
 	mapc_icr_requested_duration      = 0.0;
@@ -926,10 +973,18 @@ void Node :: InitializeVariables() {
 	dso_tx_flag  = 0;
 	dso_rr_idx   = 0;
 	for (int _c = 0; _c < NUM_CHANNELS_KOMONDOR; ++_c) dso_channels_for_tx[_c] = FALSE;
-	dso_dual_tx = 0;
-	dso_primary_dest_id = NODE_ID_NONE;
-	dso_prim_data_left  = -1;
-	dso_prim_data_right = -1;
+	for (int _c = 0; _c < NUM_CHANNELS_KOMONDOR; ++_c) dso_span_channels[_c] = FALSE;
+	dso_span_pp_bitmap = 0;
+	dso_ap_on_subband = 0;
+	dso_ap_stored_primary = node_params.current_primary_channel;
+	icr_rx_decodable = 0;
+	dso_sta_on_subband = 0;
+	dso_sta_stored_primary = node_params.current_primary_channel;
+	dso_icf_decodable = 0;
+	dso_icf_packet_id = NO_PACKET_ID;
+	dso_mu_active = 0;
+	dso_mu_num_users = 0;
+	dso_sta_ru_moved = 0;
 
 	// NPCA
 	npca_enabled              = node_params.npca_enabled;
@@ -938,9 +993,11 @@ void Node :: InitializeVariables() {
 	npca_switching_delay_us   = node_params.npca_switching_delay_us;
 	npca_switch_back_delay_us = node_params.npca_switch_back_delay_us;
 	npca_init_qsrc            = node_params.npca_init_qsrc;
-	npca_timer_duration       = (double)NPCA_TIMER_DEFAULT_US * MICRO_VALUE;
 	npca_on_npca_channel      = 0;
 	npca_sta_on_npca_channel  = 0;
+	npca_txop_active          = 0;
+	npca_obss_txop_end        = 0.0;
+	current_tx_attempt        = -1;
 	npca_stored_backoff_counter = 0;
 	npca_stored_cw            = 0;
 	npca_stored_primary_channel = node_params.current_primary_channel;
@@ -1114,8 +1171,12 @@ void Node :: InitializeVariables() {
 	/******************************
 	 *  SPATIAL REUSE
 	 *****************************/
-	// Detect whether the SR is enabled or not
-	if (node_params.node_type == NODE_TYPE_AP && node_params.bss_color >= 0) {
+	// Detect whether the SR is enabled or not. Not with NPCA: the BSS color is then used only
+	// to classify inter-BSS PPDUs for the NPCA switch (the STAs take this setting from their AP).
+	// Not with DSO either: a DSO exchange started in an SR TXOP would use the SR power limit
+	// with an MCS chosen for full power (the combination is not modelled).
+	// BSS color 0 (or -1, empty column) means no color: no SR.
+	if (node_params.node_type == NODE_TYPE_AP && node_params.bss_color > 0 && !npca_enabled && !dso_enabled) {
 		sr_state.spatial_reuse_enabled = TRUE;
 	} else {
 		sr_state.spatial_reuse_enabled = FALSE;

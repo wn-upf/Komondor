@@ -237,4 +237,31 @@ double FixTimeOffset(double time_value, int trunc_pos, int round_pos){
 	return fixed_time_value;
 }
 
+/**
+* Return a short name for a packet type (used in logs)
+* @param "packet_type" [type int]: packet type (PACKET_TYPE_*)
+* @return "name" [type const char*]: name of the packet type
+*/
+inline const char* PacketTypeName(int packet_type){
+	switch(packet_type){
+		case PACKET_TYPE_DATA:			return "DATA";
+		case PACKET_TYPE_ACK:			return "ACK";
+		case PACKET_TYPE_MCS_REQUEST:	return "MCS_REQUEST";
+		case PACKET_TYPE_MCS_RESPONSE:	return "MCS_RESPONSE";
+		case PACKET_TYPE_RTS:			return "RTS";
+		case PACKET_TYPE_CTS:			return "CTS";
+		case PACKET_TYPE_ICF:			return "ICF";
+		case PACKET_TYPE_ICR:			return "ICR";
+		case PACKET_TYPE_TF:			return "TF";
+		case PACKET_TYPE_MU_RTS_TXS:	return "MU_RTS_TXS";
+		case PACKET_TYPE_ACK_TF:		return "ACK_TF";
+		case PACKET_TYPE_DSO_ICF:		return "DSO_ICF";
+		case PACKET_TYPE_DSO_ICR:		return "DSO_ICR";
+		case PACKET_TYPE_NPCA_ICF:		return "NPCA_ICF";
+		case PACKET_TYPE_NPCA_ICR:		return "NPCA_ICR";
+		case PACKET_TYPE_CTS_MAPC:		return "CTS_MAPC";
+		default:						return "UNKNOWN";
+	}
+}
+
 #endif

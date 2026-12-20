@@ -168,6 +168,14 @@ void Komondor::GenerateNodesByReadingInputFile(const char *nodes_filename) {
                 early_max_ch = atoi(GetField(tmp_ch, IX_MAX_CH_ALLOWED));
                 free(tmp_ch);
             }
+            // DSO capability of a STA (optional column): the AP needs it to schedule DSO
+            int early_dso_en = 0;
+            {
+                char *tmp_dso = strdup(line_nodes);
+                const char *dso_c = GetField(tmp_dso, IX_DSO_ENABLED);
+                early_dso_en = (dso_c != NULL) ? atoi(dso_c) : 0;
+                free(tmp_dso);
+            }
 
             // Link logic
             for(int w = 0; w < total_wlans_number; ++w){
@@ -180,6 +188,7 @@ void Komondor::GenerateNodesByReadingInputFile(const char *nodes_filename) {
                                 wlan_container[w].list_sta_id[s]     = node_container[node_ix].node_params.node_id;
                                 wlan_container[w].sta_min_channel[s] = early_min_ch;
                                 wlan_container[w].sta_max_channel[s] = early_max_ch;
+                                wlan_container[w].sta_dso_enabled[s] = early_dso_en;
                                 break;
                             }
                         }

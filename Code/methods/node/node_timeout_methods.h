@@ -123,6 +123,12 @@ void Node :: CtsTimeout(trigger_t &){
 		return;
 	}
 
+	if (node_state == STATE_RX_DSO_ICR) {
+		LOGS(node_params.save_node_logs, node_logger.file,
+			"%.15f;N%d;S%d;%s;%s DSO: ICR TIMEOUT (N%d did not answer the DSO ICF)\n",
+			SimTime(), node_params.node_id, node_state, LOG_D17, LOG_LVL2, current_destination_id);
+	}
+
 	// Retransmissions: see the matching comment in AckTimeout. An RTS/CTS (or ICF/ICR)
 	// failure also counts as a failed attempt for the packets it was protecting.
 	int _num_retained = 0;
@@ -199,10 +205,9 @@ void Node :: DataTimeout(trigger_t &){
 }
 
 /**
- * NAV reset after an unanswered ICF or MU-RTS/TXS (as the IEEE 802.11 NAV reset after an
- * RTS / MU-RTS): a node whose NAV was last set by such a frame may reset it if no frame
- * starts within 2*SIFS + response (ICR / CTS) + aRxPHYStartDelay + 2*slot after its end,
- * i.e., the exchange it announced did not take place. Armed in InportSomeNodeFinishTX,
+ * NAV reset after an unanswered ICF or MU-RTS/TXS: a node whose NAV was last set by such a
+ * frame may reset it if no frame starts within 2*SIFS + response (ICR / CTS) + RX PHY start
+ * delay + 2*slot after its end, i.e., the exchange it announced did not take place. Armed in InportSomeNodeFinishTX,
  * cancelled in InportSomeNodeStartTX when a frame is detected.
  */
 void Node :: NavReset(trigger_t &){
@@ -232,6 +237,27 @@ void Node :: NavTimeout(trigger_t &){
 		SimTime(), node_params.node_id, node_state, LOG_D17, LOG_LVL1);
 
 	node_stats.time_in_nav = node_stats.time_in_nav + (SimTime() - node_stats.last_time_not_in_nav);
+
+	// NPCA: the NAV set by the OBSS PPDU on the BSS primary does not interrupt an ongoing
+	// NPCA exchange (ICF/ICR/DATA/ACK), which ends with RestartNode (back to the BSS primary).
+	// The NPCA time is over, though: expire NPCA_TIMER now, so that NpcaSwitchBack runs as
+	// soon as the exchange is no longer active (e.g. after an AP's ICR timeout).
+	if (npca_txop_active) {
+		LOGS(node_params.save_node_logs,node_logger.file,
+			"%.15f;N%d;S%d;%s;%s NAV timeout during an NPCA exchange: ignored\n",
+			SimTime(), node_params.node_id, node_state, LOG_D17, LOG_LVL3);
+		if (npca_on_npca_channel) trigger_npca_timer.Set(FixTimeOffset(SimTime(), 13, 12));
+		return;
+	}
+	// Otherwise, the end of that NAV (the OBSS TXOP) ends the stay on the NPCA channel:
+	// switch back to the BSS primary now (NpcaSwitchBack resumes the stored backoff)
+	if (npca_on_npca_channel) {
+		LOGS(node_params.save_node_logs,node_logger.file,
+			"%.15f;N%d;S%d;%s;%s NAV timeout on the NPCA channel: returning to the BSS primary\n",
+			SimTime(), node_params.node_id, node_state, LOG_D17, LOG_LVL3);
+		trigger_npca_timer.Set(FixTimeOffset(SimTime(), 13, 12));
+		return;
+	}
 
 	// A node actively transmitting its own frame right now (e.g. an ACK/DATA/RTS/CTS/ICF/...)
 	// already has a reliably-armed trigger_toFinishTX that will correctly advance node_state

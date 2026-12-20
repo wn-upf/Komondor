@@ -505,7 +505,14 @@ void ComputeMaxInterference(double *max_pw_interference, int *channel_max_interf
 	*channel_max_interference = notification_interest.left_channel;
 
 	if(node_state == STATE_RX_DATA || node_state == STATE_RX_ACK || node_state == STATE_NAV
-		|| node_state == STATE_RX_RTS || node_state == STATE_RX_CTS || node_state == STATE_SENSING){
+		|| node_state == STATE_RX_RTS || node_state == STATE_RX_CTS || node_state == STATE_SENSING
+		// MAPC: waiting for / receiving the ICF, ICR, MU-RTS/TXS, its CTS and the TF
+		|| node_state == STATE_WAIT_ICR || node_state == STATE_WAIT_MU_RTS
+		|| node_state == STATE_WAIT_CTS_MAPC || node_state == STATE_WAIT_TF
+		|| node_state == STATE_RX_ICF || node_state == STATE_RX_ICR || node_state == STATE_RX_MU_RTS
+		|| node_state == STATE_RX_CTS_MAPC || node_state == STATE_RX_TF
+		// DSO/NPCA AP: receiving the ICR
+		|| node_state == STATE_RX_DSO_ICR || node_state == STATE_RX_NPCA_ICR){
 
 		/* Sum beamforming-corrected power from every active transmitter except the
 		 * intended source.  power_received_per_node already stores effective

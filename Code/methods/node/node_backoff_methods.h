@@ -251,23 +251,62 @@ void Node :: RestartNode(int called_by_time_out){
 	sr_state.mapc_cosr_active = 0;
 	mapc_pending_ack_valid = 0;	///> Restart MAPC ACK state too, so a stale/late ACK TF for this TXOP is never answered after rejoining SENSING
 	pp_punctured_bitmap = 0;
+	// DSO AP: end of the DSO exchange. Back to the BSS primary; the STA is back on its
+	// primary subband only after SIFS + slot + RX PHY start delay + its switching back delay,
+	// and no TXOP is initiated to it before
+	if (dso_ap_on_subband) {
+		SetPrimaryChannel(dso_ap_stored_primary);
+		dso_ap_on_subband = 0;
+	}
+	if (dso_tx_flag && node_params.node_type == NODE_TYPE_AP && dso_mu_active) {
+		// Multi-user DSO: every user on its DSO subband switches back
+		for (int _k = 0; _k < dso_mu_num_users; ++_k) {
+			if (dso_mu_on_dso_subband[_k]) dso_sta_available_at[dso_mu_sta[_k]] = SimTime() + SIFS + SLOT_TIME
+				+ (double)(DSO_RX_PHY_START_DELAY_US + DSO_SWITCH_BACK_DELAY_US) * MICRO_VALUE;
+		}
+	} else if (dso_tx_flag && node_params.node_type == NODE_TYPE_AP && current_destination_id >= 0) {
+		dso_sta_available_at[current_destination_id] = SimTime() + SIFS + SLOT_TIME
+			+ (double)(DSO_RX_PHY_START_DELAY_US + DSO_SWITCH_BACK_DELAY_US) * MICRO_VALUE;
+	}
 	dso_tx_flag = 0;
-	trigger_dso_icr_timeout.Cancel();
-	trigger_npca_switch.Cancel();
-	trigger_npca_timer.Cancel();
-	trigger_npca_icr_timeout.Cancel();
-	trigger_npca_backoff.Cancel();
-	if (npca_on_npca_channel || npca_sta_on_npca_channel)
-		node_params.current_primary_channel = npca_stored_primary_channel;
-	npca_on_npca_channel = 0;
-	npca_sta_on_npca_channel = 0;
-	dso_dual_tx = 0;
-	dso_primary_dest_id = NODE_ID_NONE;
-
-	// Cancel triggers for safety
+	dso_mu_active = 0;
+	dso_mu_num_users = 0;
+	// Multi-user DSO STA served on an RU of its primary subband without P20: back to P20
+	// now (no subband switch, so no switching back delay)
+	if (dso_sta_ru_moved) {
+		SetPrimaryChannel(dso_sta_stored_primary);
+		dso_sta_ru_moved = 0;
+	}
+	icr_rx_decodable = 0;
+	// DSO STA: end of the DSO exchange (ACK sent, DATA timeout, ...): switch back to the
+	// primary subband no later than the switching back delay after the end-of-exchange
+	// timeout (SIFS + slot + RX PHY start delay)
+	if (dso_sta_on_subband && !trigger_dso_switch_back.Active()) {
+		trigger_dso_switch_back.Set(FixTimeOffset(SimTime() + SIFS + SLOT_TIME
+			+ (double)(DSO_RX_PHY_START_DELAY_US + DSO_SWITCH_BACK_DELAY_US) * MICRO_VALUE, 13, 12));
+	}
+	// Cancel triggers for safety (before the NPCA handling below, which may schedule a backoff)
 	trigger_end_backoff.Cancel();
 	trigger_recover_cts_timeout.Cancel();
 	trigger_start_backoff.Cancel();
+
+	// NPCA: the end of an exchange on the NPCA channel does not end the NPCA operation. The
+	// node stays there until NPCA_TIMER expires, keeping the OBSS NAV; then it
+	// restores the stored backoff instead of drawing a new one
+	int npca_handled = 0;
+	if (npca_on_npca_channel) {
+		npca_handled = 1;
+		NpcaExchangeEnded();
+	} else {
+		trigger_npca_switch.Cancel();
+		trigger_npca_timer.Cancel();
+		trigger_npca_icr_timeout.Cancel();
+		trigger_npca_backoff.Cancel();
+		if (npca_sta_on_npca_channel) SetPrimaryChannel(npca_stored_primary_channel);
+		npca_sta_on_npca_channel = 0;
+		npca_txop_active = 0;
+	}
+
 
 	LOGS(node_params.save_node_logs,node_logger.file, "%.15f;N%d;S%d;%s;%s node_is_transmitter = %d "
 			"/ buffer.QueueSize() = %d\n",
@@ -275,7 +314,10 @@ void Node :: RestartNode(int called_by_time_out){
 		node_is_transmitter, buffer.QueueSize());
 
 	// Generate new BO in case of being a TX node
-	if(node_is_transmitter && buffer.QueueSize() > 0){
+	if (npca_handled) {
+		// NPCA: next packet ID; the backoff is the NPCA one or the stored primary one
+		if (node_is_transmitter && buffer.QueueSize() > 0) ++packet_id;
+	} else if(node_is_transmitter && buffer.QueueSize() > 0){
 
 		// Set the ID of the next packet
 		++packet_id;
@@ -347,7 +389,7 @@ void Node :: RestartNode(int called_by_time_out){
 	trigger_ACK_timeout.Cancel();			// Trigger when ACK hasn't arrived in time
 	trigger_CTS_timeout.Cancel();			// Trigger when CTS hasn't arrived in time
 	trigger_DATA_timeout.Cancel();			// Trigger when DATA TX could not start due to RTS/CTS failure
-	trigger_NAV_timeout.Cancel();  			// Trigger for the NAV
+	if (!npca_handled) trigger_NAV_timeout.Cancel();	// Trigger for the NAV (NPCA: the OBSS NAV still holds)
 
 }
 
@@ -421,6 +463,53 @@ void Node:: CallSensing(trigger_t &){
 }
 
 /**
+ * MAPC control frame (ICR, MU-RTS/TXS, its CTS, TF) starting while this node waits for it:
+ * returns TRUE if it cannot be received (SINR / sensitivity check, as for any frame), in
+ * which case the node keeps waiting and the pending timeout applies. Otherwise it records
+ * the end of the frame (see HandleMapcReceptionLost) and returns FALSE.
+ */
+int Node :: MapcControlFrameLost(const Notification &notification) {
+	UpdateSINRFromNotification(notification);
+	loss_reason = IsPacketLost(node_params.current_primary_channel, notification, notification,
+		current_sinr, node_params.capture_effect, current_pd,
+		power_rx_interest, node_params.constant_per, node_params.node_id, node_params.capture_effect_model);
+	if (loss_reason != PACKET_NOT_LOST && loss_reason != PACKET_LOST_OUTSIDE_CH_RANGE) {
+		LOGS(node_params.save_node_logs, node_logger.file,
+			"%.15f;N%d;S%d;%s;%s Frame (type %d) from N%d cannot be received (reason %d (%s), SINR = %.2f dB): "
+			"still waiting (timeout at %.12f)\n",
+			SimTime(), node_params.node_id, node_state, LOG_D15, LOG_LVL3, notification.packet_type,
+			notification.source_id, loss_reason, LossReasonName(loss_reason), ConvertPower(LINEAR_TO_DB, current_sinr),
+			(node_state == STATE_WAIT_MU_RTS) ? trigger_NAV_timeout.GetTime()
+				: (node_state == STATE_WAIT_TF) ? trigger_DATA_timeout.GetTime() : trigger_CTS_timeout.GetTime());
+		return TRUE;
+	}
+	mapc_rx_end_time = SimTime() + ((notification.tx_duration > 0) ? notification.tx_duration : 0);
+	return FALSE;
+}
+
+/**
+ * A MAPC control frame being received (ICR, MU-RTS/TXS, its CTS, TF) was lost to
+ * interference. Instead of restarting, the node goes back to waiting and the frame's
+ * timeout fires when the frame would have ended, so the usual rules apply (e.g. the
+ * coordinator proceeds solo after a missing ICR). Returns FALSE for other states.
+ */
+int Node :: HandleMapcReceptionLost() {
+	double t = (mapc_rx_end_time > SimTime()) ? mapc_rx_end_time : SimTime();
+	t = FixTimeOffset(t, 13, 12);
+	switch (node_state) {
+		case STATE_RX_ICR:      node_state = STATE_WAIT_ICR;      trigger_CTS_timeout.Set(t);  break;
+		case STATE_RX_CTS_MAPC: node_state = STATE_WAIT_CTS_MAPC; trigger_CTS_timeout.Set(t);  break;
+		case STATE_RX_MU_RTS:   node_state = STATE_WAIT_MU_RTS;   trigger_NAV_timeout.Set(t);  break;
+		case STATE_RX_TF:       node_state = STATE_WAIT_TF;       trigger_DATA_timeout.Set(t); break;
+		default: return FALSE;
+	}
+	LOGS(node_params.save_node_logs, node_logger.file,
+		"%.15f;N%d;S%d;%s;%s MAPC control frame from N%d lost: back to waiting; timeout at %.12f\n",
+		SimTime(), node_params.node_id, node_state, LOG_D19, LOG_LVL3, incoming_notification.source_id, t);
+	return TRUE;
+}
+
+/**
  * Handle InportSomeNodeStartTX for STATE_WAIT_ICR (coordinator waiting for ICR)
  */
 void Node :: HandleStartTX_StateWaitIcr(const Notification &notification) {
@@ -430,11 +519,11 @@ void Node :: HandleStartTX_StateWaitIcr(const Notification &notification) {
 			&& notification.destination_id == node_params.node_id
 			&& notification.source_id == mapc_selected_peer_id
 			&& notification.mapc_group_id == wlan.mapc_group_ids[mapc_active_group_idx]) {
+		// Also sets power_rx_interest, so that SINR is correct if an interferer
+		// arrives during ICR reception (HandleStartTX_StateRxData uses it).
+		if (MapcControlFrameLost(notification)) return;
 		trigger_CTS_timeout.Cancel();
 		incoming_notification = notification;
-		// Initialize power_rx_interest so that SINR is correct if an interferer
-		// arrives during ICR reception (HandleStartTX_StateRxData uses it).
-		UpdateSINRFromNotification(notification);
 		node_state = STATE_RX_ICR;
 		LOGS(node_params.save_node_logs, node_logger.file,
 			"%.15f;N%d;S%d;%s;%s Received ICR from N%d -> STATE_RX_ICR\n",
@@ -449,11 +538,11 @@ void Node :: HandleStartTX_StateWaitIcr(const Notification &notification) {
 void Node :: HandleStartTX_StateWaitMuRts(const Notification &notification) {
 	if (notification.packet_type == PACKET_TYPE_MU_RTS_TXS
 			&& notification.destination_id == node_params.node_id) {
+		// Also sets power_rx_interest, so that SINR is correct if an interferer
+		// arrives during MU-RTS reception (HandleStartTX_StateRxData uses it).
+		if (MapcControlFrameLost(notification)) return;
 		trigger_NAV_timeout.Cancel();
 		incoming_notification = notification;
-		// Initialize power_rx_interest so that SINR is correct if an interferer
-		// arrives during MU-RTS reception (HandleStartTX_StateRxData uses it).
-		UpdateSINRFromNotification(notification);
 		node_state = STATE_RX_MU_RTS;
 		LOGS(node_params.save_node_logs, node_logger.file,
 			"%.15f;N%d;S%d;%s;%s Received MU-RTS/TXS from N%d -> STATE_RX_MU_RTS\n",
@@ -470,12 +559,12 @@ void Node :: HandleStartTX_StateWaitCtsMapc(const Notification &notification) {
 	if (notification.packet_type == PACKET_TYPE_CTS_MAPC
 			&& notification.destination_id == node_params.node_id
 			&& notification.source_id == mapc_selected_peer_id) {
+		// Also sets power_rx_interest, so that SINR is correct if an interferer
+		// arrives during the CTS reception (HandleStartTX_StateRxData uses it).
+		if (MapcControlFrameLost(notification)) return;
 		trigger_CTS_timeout.Cancel();
 		incoming_notification = notification;
 		receiving_from_node_id = notification.source_id;
-		// Initialize power_rx_interest so that SINR is correct if an interferer
-		// arrives during the CTS reception (HandleStartTX_StateRxData uses it).
-		UpdateSINRFromNotification(notification);
 		node_state = STATE_RX_CTS_MAPC;
 		LOGS(node_params.save_node_logs, node_logger.file,
 			"%.15f;N%d;S%d;%s;%s Receiving CTS (answer to MU-RTS/TXS) from N%d -> STATE_RX_CTS_MAPC\n",
@@ -489,7 +578,7 @@ void Node :: HandleStartTX_StateWaitCtsMapc(const Notification &notification) {
  */
 void Node :: HandleStartTX_StateWaitTf(const Notification &notification) {
 	// Co-SR fallback: the coordinator found simultaneous TX infeasible and sends its own
-	// DATA instead of the TF (ProceedAfterIcr). Switch to the time-sharing rules and
+	// DATA instead of the TF (ProceedAfterIcr). Switch to the time-sharing sequence and
 	// wait for the MU-RTS/TXS granting our slot after its DATA/ACK, as in Co-TDMA.
 	if (notification.packet_type == PACKET_TYPE_DATA
 			&& notification.source_id == coordinator_ap_id
@@ -510,11 +599,11 @@ void Node :: HandleStartTX_StateWaitTf(const Notification &notification) {
 	if (notification.packet_type == PACKET_TYPE_TF
 			&& notification.destination_id == NODE_ID_MAPC_BROADCAST
 			&& notification.mapc_group_id == wlan.mapc_group_ids[mapc_active_group_idx]) {
+		// Also sets power_rx_interest, so that SINR is correct if an interferer
+		// arrives during TF reception (HandleStartTX_StateRxData uses it).
+		if (MapcControlFrameLost(notification)) return;
 		trigger_DATA_timeout.Cancel();
 		incoming_notification = notification;
-		// Initialize power_rx_interest so that SINR is correct if an interferer
-		// arrives during TF reception (HandleStartTX_StateRxData uses it).
-		UpdateSINRFromNotification(notification);
 		node_state = STATE_RX_TF;
 		LOGS(node_params.save_node_logs, node_logger.file,
 			"%.15f;N%d;S%d;%s;%s Received TF from N%d -> STATE_RX_TF\n",

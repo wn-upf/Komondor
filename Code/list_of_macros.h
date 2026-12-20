@@ -118,13 +118,13 @@
 #define STATE_TX_ACK_TF		24	///> Transmitting ACK TF (coordinator, Co-BF/Co-SR)
 #define STATE_WAIT_ACK_TF	25	///> Waiting for ACK TF (coordinated AP and STAs, Co-BF/Co-SR)
 // DSO (Dynamic Subband Operation) states
-#define STATE_TX_DSO_ICF	26	///> Transmitting DSO ICF (non-HT dup, full BSS BW)
-#define STATE_RX_DSO_ICR	27	///> Waiting for STA ICR on DSO subband (timer-modelled)
-#define STATE_TX_DATA_DSO	28	///> Transmitting DATA on DSO subband
-#define STATE_WAIT_ACK_DSO	29	///> Waiting ACK after DSO DATA
+#define STATE_TX_DSO_ICF	26	///> AP transmitting the DSO ICF
+#define STATE_RX_DSO_ICR	27	///> AP waiting for / receiving the ICR(s) of a DSO exchange
+#define STATE_TX_DATA_DSO	28	///> AP transmitting the DATA of a DSO exchange
+#define STATE_WAIT_ACK_DSO	29	///> AP waiting for the ACK(s)/BA(s) of a DSO exchange
 
-// NPCA (Non-Primary Channel Access) states -- SS37.18 D1.1
-#define STATE_TX_NPCA_ICF	30	///> Transmitting mandatory ICF at start of NPCA TXOP
+// NPCA (Non-Primary Channel Access) states
+#define STATE_TX_NPCA_ICF	30	///> AP transmitting the ICF that starts an NPCA exchange
 #define STATE_RX_NPCA_ICR	31	///> AP waiting for ICR response on NPCA secondary channels
 #define STATE_TX_DATA_NPCA	32	///> Transmitting DATA on NPCA channels
 #define STATE_WAIT_ACK_NPCA	33	///> Waiting ACK after NPCA DATA
@@ -181,6 +181,7 @@
 // Destination and source node IDs
 #define NODE_ID_NONE			-1
 #define NODE_ID_MAPC_BROADCAST	-2	///> Group-addressed MAPC frames (ICF, TF, MU-RTS/TXS)
+#define NODE_ID_DSO_MU			-3	///> Multi-user DSO frames (DSO ICF and DL MU PPDU): the users are listed in TxInfo
 #define WLAN_ID_NONE			-1
 
 // Packets
@@ -200,9 +201,9 @@
 #define PACKET_TYPE_MU_RTS_TXS		9		///> MU-RTS TXS type (grants coordinated AP TX slot)
 #define PACKET_TYPE_ACK_TF			10		///> MAPC ACK Trigger Frame (coordinator triggers simultaneous ACKs, Co-BF/Co-SR)
 // DSO packet types (distinct from MAPC ICF/ICR)
-#define PACKET_TYPE_DSO_ICF		11		///> DSO Initial Control Frame: non-HT dup, full BSS BW
+#define PACKET_TYPE_DSO_ICF		11		///> DSO ICF: starts a DSO exchange (multi-user: users and RUs in TxInfo)
 #define PACKET_TYPE_DSO_ICR		12		///> DSO Initial Control Response: DSO subband only
-#define PACKET_TYPE_NPCA_ICF	13		///> NPCA Initial Control Frame (non-HT/non-HT dup, 6/12/24 Mb/s)
+#define PACKET_TYPE_NPCA_ICF	13		///> NPCA ICF: starts an NPCA exchange on the NPCA channels
 #define PACKET_TYPE_NPCA_ICR	14		///> NPCA Initial Control Response
 #define PACKET_TYPE_CTS_MAPC	15		///> CTS sent by the coordinated AP in response to the MU-RTS/TXS (Co-TDMA); kept apart from PACKET_TYPE_CTS so that it never enters the RTS/CTS logic
 #define TRANSMISSION_MODE_NPCA	5		///> PacketExchangeSequence mode discriminator for NPCA
@@ -500,7 +501,7 @@
 #define SIFS 		(16 * MICRO_VALUE)			///> SIFS value
 #define DIFS		(SIFS + (2 * SLOT_TIME))	///> DIFS value
 #define PIFS		(SIFS + SLOT_TIME)			///> PIFS value
-#define RX_PHY_START_DELAY	(25 * MICRO_VALUE)	///> aRxPHYStartDelay (OFDM PHY, 20 MHz): used in the NAV reset after an unanswered ICF or MU-RTS/TXS
+#define RX_PHY_START_DELAY	(25 * MICRO_VALUE)	///> RX PHY start delay: used in the NAV reset after an unanswered ICF or MU-RTS/TXS
 
 #define IEEE_AX_SF_LENGTH				16					///> Service field length [bits]
 #define IEEE_AX_MD_LENGTH				32					///> MPDU delimiter if packet aggregation is used [bits]
@@ -514,22 +515,30 @@
 //#define IEEE_AX_APP_DATA_LENGTH			11728				///> DATA length [bits]
 #define IEEE_AX_BACK_LENGTH				432					///> Block-ACK length [bits]
 #define IEEE_AX_SU_SPATIAL_STREAMS		1					///> Number of spatial streams
-// DSO overhead constants (spec �37.26, non-HT dup PPDU at 6 Mb/s)
-#define DSO_ICF_DURATION_US		52		///> ICF PPDU duration (non-HT dup, 6 Mb/s, short preamble)
-#define DSO_SWITCH_TIME_US		 8		///> STA subband re-tune latency (D1.1 minimum, ~1 OFDM symbol)
-#define DSO_ICR_DURATION_US		28		///> ICR response duration (UL MU CS)
-// Total DSO overhead before DATA: ICF+SIFS+SWITCH+ICR+SIFS = 52+16+8+28+16 = 120 us (+ SIFS = 136 us)
+// DSO constants
+#define DSO_ICF_DURATION_US		52		///> DSO ICF duration, without the padding
+#define DSO_SWITCH_TIME_US		 8		///> Padding at the end of the DSO ICF, during which the STA switches to its DSO subband
+#define DSO_ICR_DURATION_US		28		///> DSO ICR duration
+#define DSO_SWITCH_BACK_DELAY_US	 8		///> Time a STA takes to switch back to its primary subband
+#define DSO_RX_PHY_START_DELAY_US	20		///> RX PHY start delay: the STA's end-of-exchange timeout is SIFS + slot + this delay
+#define DSO_UL_MU_CS_ED_DBM		-62		///> Energy threshold (per 20 MHz channel) of the STA's carrier sense on its RU before sending the ICR
+#define MAX_DSO_MU_USERS			8		///> Maximum number of STAs served in one multi-user DSO exchange
+#define DSO_MU_RX_NONE				0		///> Multi-user DSO, AP: no ICR/BA from the user (yet)
+#define DSO_MU_RX_OK				1		///> Receiving a decodable ICR/BA
+#define DSO_MU_RX_BAD				2		///> Receiving an ICR/BA that cannot be decoded
+#define DSO_MU_RX_DONE_OK			3		///> ICR/BA received
+#define DSO_MU_RX_DONE_BAD			4		///> ICR/BA finished, not received
+// Total DSO overhead before DATA: ICF(+padding)+SIFS+ICR+SIFS = (52+8)+16+28+16 = 120 us
 
-// NPCA overhead constants (SS37.18.4 rule 6; same format as DSO ICF)
-#define NPCA_ICF_DURATION_US		52		///> NPCA ICF PPDU duration (non-HT dup, 6 Mb/s)
+// NPCA constants
+#define NPCA_ICF_DURATION_US		52		///> NPCA ICF duration
 #define NPCA_ICR_DURATION_US		28		///> NPCA ICR response duration
 #define NPCA_SWITCH_TIME_US		 8		///> NPCA radio re-tune time (us)
 // NPCA parameter defaults
-#define NPCA_INIT_QSRC_DEFAULT			0	///> Init_QSRC_NPCA: CW seeded at CWmin
+#define NPCA_INIT_QSRC_DEFAULT			0	///> Initial NPCA retry stage: the NPCA CW starts at 2^stage * (CWmin + 1) - 1 (0 = CWmin)
 #define NPCA_MIN_DUR_THRESHOLD_DEFAULT_US	100	///> NPCA Minimum Duration Threshold (us)
 #define NPCA_SWITCHING_DELAY_DEFAULT_US		16	///> NPCA switching delay (us)
 #define NPCA_SWITCH_BACK_DELAY_DEFAULT_US	16	///> NPCA switch back delay (us)
-#define NPCA_TIMER_DEFAULT_US			5000	///> NPCA_TIMER: max stay on NPCA channel (us)
 
 // CSV column index for dso_enabled (IX_TRAFFIC_TYPE=36 is already taken)
 #define IX_DSO_ENABLED			37		///> Optional node CSV column: dso_enabled (0/1)

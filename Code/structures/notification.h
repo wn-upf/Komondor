@@ -102,6 +102,13 @@ struct TxInfo
 	int dso_tx;            ///> 1 = frame belongs to a DSO TXOP; 0 = normal
 	int dso_subband_left;  ///> Left channel of DSO secondary subband
 	int dso_subband_right; ///> Right channel of DSO secondary subband
+	// Multi-user DSO (destination NODE_ID_DSO_MU): one entry per scheduled STA
+	int dso_mu_num_users;						///> Number of users (0 = not a multi-user frame)
+	int dso_mu_sta[MAX_DSO_MU_USERS];			///> STA of each user
+	int dso_mu_ru_left[MAX_DSO_MU_USERS];		///> First 20 MHz channel of the user's RU
+	int dso_mu_ru_right[MAX_DSO_MU_USERS];		///> Last 20 MHz channel of the user's RU
+	int dso_mu_num_packets[MAX_DSO_MU_USERS];	///> MPDUs of the user's A-MPDU (DATA)
+	int dso_mu_first_packet_id[MAX_DSO_MU_USERS];	///> ID of the first MPDU of the user's A-MPDU (DATA)
 
 	// Adaptive ACK suppression
 	int ack_required;	///> 1 = receiver must send ACK; 0 = ACK suppressed by transmitter
@@ -112,7 +119,7 @@ struct TxInfo
 	int mapc_is_coordinator_tx;
 
 	// Co-SR fallback: 1 if the frame belongs to a Co-SR TXOP that fell back to time
-	// sharing (infeasible simultaneous TX), i.e., it follows the Co-TDMA DATA/ACK rules
+	// sharing (infeasible simultaneous TX), i.e., it follows the Co-TDMA DATA/ACK sequence
 	int mapc_time_sharing;
 
 	/**

@@ -147,6 +147,7 @@ Notification Node :: GenerateNotification(int packet_type, int destination_id, i
 	// Spatial Reuse parameters
 	notification.tx_info.bss_color = node_params.bss_color;
 	notification.tx_info.srg = node_params.srg;
+	notification.tx_info.dso_mu_num_users = 0;	// not a multi-user DSO frame (DsoMuSetUserList)
 
 	// Beamforming parameters (per-TXOP; updated in PrepareNewTransmission)
 	if (node_params.beamforming_enabled) {
@@ -431,6 +432,18 @@ void Node :: SendResponsePacket(trigger_t &){
 			break;
 		}
 
+		case STATE_TX_NPCA_ICR:{
+			LOGS(node_params.save_node_logs, node_logger.file,
+				"%.15f;N%d;S%d;%s;%s SIFS completed after ICF, sending %s ICR to N%d on [%d,%d]\n",
+				SimTime(), node_params.node_id, node_state, LOG_I00, LOG_LVL3,
+				(icr_notification.packet_type == PACKET_TYPE_DSO_ICR) ? "DSO" : "NPCA", current_destination_id,
+				icr_notification.left_channel, icr_notification.right_channel);
+			outportSelfStartTX(icr_notification);
+			time_to_trigger = SimTime() + current_tx_duration;
+			trigger_toFinishTX.Set(FixTimeOffset(time_to_trigger, 13, 12));
+			break;
+		}
+
 		case STATE_TX_CTS_MAPC:{
 			LOGS(node_params.save_node_logs, node_logger.file,
 				"%.15f;N%d;S%d;%s;%s SIFS completed after MU-RTS/TXS, sending CTS to N%d...\n",
@@ -505,16 +518,22 @@ void Node :: ScheduleTransmission(int first_packet_type){
 		num_packets_in_flight = limited_num_packets_aggregated;
 	}
 
-	LOGS(node_params.save_node_logs,node_logger.file,
-		"%.15f;N%d;S%d;%s;%s -------------------------------------\n",
-		SimTime(), node_params.node_id, node_state, LOG_D08, LOG_LVL2);
-	LOGS(node_params.save_node_logs,node_logger.file,
-		"%.15f;N%d;S%d;%s;%s TRANSMISSION #%d STARTED\n",
-		SimTime(), node_params.node_id, node_state, LOG_D08, LOG_LVL2,
-		node_stats.rts_cts_sent);
-	LOGS(node_params.save_node_logs,node_logger.file,
-		"%.15f;N%d;S%d;%s;%s -------------------------------------\n",
-		SimTime(), node_params.node_id, node_state, LOG_D08, LOG_LVL2);
+	// A new attempt starts with the first frame of a channel access: not with the DATA
+	// of an NPCA/DSO exchange (its ICF started it) nor with a MAPC TF (mid-TXOP)
+	if (first_packet_type != PACKET_TYPE_TF
+			&& node_state != STATE_TX_DATA_NPCA && node_state != STATE_TX_DATA_DSO) {
+		++current_tx_attempt;
+		LOGS(node_params.save_node_logs,node_logger.file,
+			"%.15f;N%d;S%d;%s;%s -------------------------------------\n",
+			SimTime(), node_params.node_id, node_state, LOG_D08, LOG_LVL2);
+		LOGS(node_params.save_node_logs,node_logger.file,
+			"%.15f;N%d;S%d;%s;%s TRANSMISSION #%d STARTED\n",
+			SimTime(), node_params.node_id, node_state, LOG_D08, LOG_LVL2,
+			current_tx_attempt);
+		LOGS(node_params.save_node_logs,node_logger.file,
+			"%.15f;N%d;S%d;%s;%s -------------------------------------\n",
+			SimTime(), node_params.node_id, node_state, LOG_D08, LOG_LVL2);
+	}
 
 	if (first_packet_type == PACKET_TYPE_RTS) {
 		LOGS(node_params.save_node_logs,node_logger.file,
@@ -793,7 +812,10 @@ void Node :: PrepareNewTransmission() {
 	}
 
 	//  - Delete / flush packets from the previous transmission
+	// Exception too: the DATA of an NPCA/DSO exchange sends the packets planned at its ICF
+	// (flushing them generated new packets and skipped the IDs of the planned ones).
 	if (node_params.traffic_model == TRAFFIC_FULL_BUFFER_NO_DIFFERENTIATION
+			&& node_state != STATE_TX_DATA_NPCA && node_state != STATE_TX_DATA_DSO
 			&& !(wlan.mapc_enabled && coordinator_ap_id == NODE_ID_NONE
 				 && exchange_sequence.frame_types[0] != PACKET_TYPE_ICF)) {
 		// Full-buffer: flush ALL stale packets before each new TXOP so that packets
@@ -871,7 +893,9 @@ void Node :: PrepareNewTransmission() {
 		// For MAPC coordinator DATA path: buffer was pre-filled at ICF time; skip
 	} else {
 		// Standard, coordinated AP, or non-full-buffer MAPC: fill before DATA
-		if (exchange_sequence.frame_types[0] != PACKET_TYPE_ICF) {
+		// (NPCA/DSO DATA: the packets were generated at the ICF; see ResizeIcfPlannedPackets)
+		if (exchange_sequence.frame_types[0] != PACKET_TYPE_ICF
+				&& node_state != STATE_TX_DATA_NPCA && node_state != STATE_TX_DATA_DSO) {
 			InitiateBurstPackets();
 		}
 	}
@@ -910,9 +934,8 @@ void Node :: PrepareNewTransmission() {
 
 	// EDCA TXOP limit: reduce aggregation to fit within the per-AC TXOP_Limit.
 	// Only active for BACKOFF_EDCA and ACs with TXOP_Limit > 0 (VO, VI).
-	// ACs with TXOP_Limit = 0 (BE, BK) mean "single PPDU per channel access" per
-	// IEEE 802.11-2020 §10.22.2.2 — their A-MPDU size is already bounded by
-	// IEEE_AX_MAX_PPDU_DURATION (applied above), which is the correct behaviour.
+	// ACs with TXOP_Limit = 0 (BE, BK) send a single PPDU per channel access: their A-MPDU
+	// size is already bounded by IEEE_AX_MAX_PPDU_DURATION (applied above).
 	if (node_params.backoff_type == BACKOFF_EDCA) {
 		double edca_txop_limit = ComputeTxopLimit(current_traffic_type, node_params.edca_param_set);
 		if (edca_txop_limit > 0.0) {
@@ -983,7 +1006,7 @@ void Node :: PrepareNewTransmission() {
 		}
 	}
 
-	// B13: DSO prohibited on NPCA channel (SS37.18.4 rule 11)
+	// No DSO on the NPCA channel
 	if (npca_on_npca_channel) dso_tx_flag = 0;
 
 	// NPCA DATA phase
@@ -991,6 +1014,10 @@ void Node :: PrepareNewTransmission() {
 		double _npca_pre = (double)(NPCA_ICF_DURATION_US + NPCA_SWITCH_TIME_US
 			+ NPCA_ICR_DURATION_US) * MICRO_VALUE + 2.0 * SIFS;
 		double _npca_cap = IEEE_AX_MAX_PPDU_DURATION - _npca_pre - SIFS - ack_duration;
+		// The NPCA TXOP must end (ACK included) by the end of the OBSS TXOP; DATA
+		// starts SIFS after the ICR, i.e., after now
+		double _npca_dl_cap = NpcaDataDurationCap(SimTime() + SIFS, ack_duration);
+		if (_npca_dl_cap < _npca_cap) _npca_cap = _npca_dl_cap;
 		if (_npca_cap < 0.0) _npca_cap = 0.0;
 		while (limited_num_packets_aggregated > 1 && data_duration > _npca_cap) {
 			--limited_num_packets_aggregated;
@@ -998,6 +1025,7 @@ void Node :: PrepareNewTransmission() {
 				num_channels_tx, current_modulation, limited_num_packets_aggregated,
 				node_params.frame_length, bits_ofdm_sym);
 		}
+		ResizeIcfPlannedPackets();
 		current_tx_duration = data_duration;
 		current_nav_time = ComputeNavTime(STATE_TX_DATA, rts_duration, cts_duration,
 			data_duration, ack_duration, SIFS);
@@ -1015,10 +1043,31 @@ void Node :: PrepareNewTransmission() {
 		ScheduleTransmission(PACKET_TYPE_DATA);
 	} else
 
-	// DSO DATA phase: channels_for_tx set to DSO subband by DsoIcrTimeout
-	if (node_state == STATE_TX_DATA_DSO) {
+	// DSO DATA phase (after the ICR). The PPDU spans from P20 to the DSO subband, punctured as
+	// the ICF (channels_for_tx/pp_punctured_bitmap restored at the ICR end), so that P20 is
+	// occupied; the STA's data is on its DSO subband only, at the MCS for the PPDU width
+	// (the AP's power is spread over the whole PPDU).
+	if (node_state == STATE_TX_DATA_DSO && dso_mu_active) {
 
-		// Apply DSO data duration cap (ICF + wait overhead already elapsed)
+		DsoMuPrepareData();
+
+	} else if (node_state == STATE_TX_DATA_DSO) {
+
+		int _dso_nch = dso_channels_for_tx[1] - dso_channels_for_tx[0] + 1;
+		int _dso_mcs = mcs_per_node[ix_mcs_per_node][(int)log2((double)(current_right_channel - current_left_channel + 1))];	// PPDU width: power spread over it
+		if (_dso_mcs <= 0) _dso_mcs = MODULATION_BPSK_1_2;
+		double _dso_bpsy = GetNumberSubcarriers(_dso_nch)
+			* Mcs_array::modulation_bits[_dso_mcs - 1]
+			* Mcs_array::coding_rates[_dso_mcs - 1]
+			* IEEE_AX_SU_SPATIAL_STREAMS;
+		current_modulation = _dso_mcs;
+		bits_ofdm_sym = _dso_bpsy;
+		limited_num_packets_aggregated = FindMaximumPacketsAggregated
+			(current_num_packets_aggregated, node_params.frame_length, _dso_bpsy);
+		ComputeFramesDuration(&rts_duration, &cts_duration, &data_duration, &ack_duration,
+			_dso_nch, _dso_mcs, limited_num_packets_aggregated,
+			node_params.frame_length, _dso_bpsy);
+		// PPDU cap (same as planned at the ICF)
 		double _dso_pre = (double)(DSO_ICF_DURATION_US + DSO_SWITCH_TIME_US
 			+ DSO_ICR_DURATION_US) * MICRO_VALUE + 2.0 * SIFS;
 		double _dso_cap = IEEE_AX_MAX_PPDU_DURATION - _dso_pre - SIFS - ack_duration;
@@ -1026,10 +1075,16 @@ void Node :: PrepareNewTransmission() {
 		while (limited_num_packets_aggregated > 1 && data_duration > _dso_cap) {
 			--limited_num_packets_aggregated;
 			ComputeFramesDuration(&rts_duration, &cts_duration, &data_duration, &ack_duration,
-				num_channels_tx, current_modulation, limited_num_packets_aggregated,
-				node_params.frame_length, bits_ofdm_sym);
+				_dso_nch, _dso_mcs, limited_num_packets_aggregated,
+				node_params.frame_length, _dso_bpsy);
 		}
+		LOGS(node_params.save_node_logs, node_logger.file,
+			"%.15f;N%d;S%d;%s;%s DSO DATA: N_agg = %d on the DSO subband [%d,%d] with modulation %d (%.0f bits per OFDM symbol); PPDU on [%d,%d]\n",
+			SimTime(), node_params.node_id, node_state, LOG_F04, LOG_LVL4, limited_num_packets_aggregated,
+			dso_channels_for_tx[0], dso_channels_for_tx[1], _dso_mcs, _dso_bpsy,
+			current_left_channel, current_right_channel);
 
+		ResizeIcfPlannedPackets();
 		current_tx_duration = data_duration;
 		current_nav_time = ComputeNavTime(STATE_TX_DATA, rts_duration, cts_duration,
 			data_duration, ack_duration, SIFS);
@@ -1046,12 +1101,14 @@ void Node :: PrepareNewTransmission() {
 			_fp_dso.packet_id, limited_num_packets_aggregated,
 			_fp_dso.timestamp_generated, current_tx_duration);
 		data_notification.tx_info.dso_tx = 1;
+		data_notification.tx_info.dso_subband_left  = dso_channels_for_tx[0];
+		data_notification.tx_info.dso_subband_right = dso_channels_for_tx[1];
 		sr_state.flag_change_in_tx_power = FALSE;
 		ScheduleTransmission(PACKET_TYPE_DATA);
 
 	} else if (exchange_sequence.frame_types[0] == PACKET_TYPE_NPCA_ICF) {
 
-		// NPCA ICF phase (SS37.18.4 rule 6): send ICF on NPCA subband
+		// NPCA ICF phase: send ICF on NPCA subband
 		node_state = STATE_TX_NPCA_ICF;
 		current_tx_duration = (double)NPCA_ICF_DURATION_US * MICRO_VALUE;
 		// Channel range already set by EndNpcaBackoff
@@ -1067,50 +1124,84 @@ void Node :: PrepareNewTransmission() {
 			ComputeFramesDuration(&rts_duration, &cts_duration, &data_duration, &ack_duration,
 				_npca_nch, _npca_mcs, limited_num_packets_aggregated,
 				node_params.frame_length, _npca_bpsy);
+			// Announce the DATA that fits before the end of the OBSS TXOP and within the
+			// PPDU cap (as in the DATA phase)
+			double _icf_cap = NpcaDataDurationCap(SimTime() + current_tx_duration + SIFS
+				+ (double)NPCA_ICR_DURATION_US * MICRO_VALUE + SIFS, ack_duration);
+			double _icf_ppdu_cap = IEEE_AX_MAX_PPDU_DURATION - ((double)(NPCA_ICF_DURATION_US
+				+ NPCA_SWITCH_TIME_US + NPCA_ICR_DURATION_US) * MICRO_VALUE + 2.0 * SIFS)
+				- SIFS - ack_duration;
+			if (_icf_ppdu_cap < _icf_cap) _icf_cap = _icf_ppdu_cap;
+			while (limited_num_packets_aggregated > 1 && data_duration > _icf_cap) {
+				--limited_num_packets_aggregated;
+				ComputeFramesDuration(&rts_duration, &cts_duration, &data_duration, &ack_duration,
+					_npca_nch, _npca_mcs, limited_num_packets_aggregated,
+					node_params.frame_length, _npca_bpsy);
+			}
 		}
-		double _npca_pre2 = (double)(NPCA_SWITCH_TIME_US + NPCA_ICR_DURATION_US) * MICRO_VALUE;
-		current_nav_time = SIFS + _npca_pre2 + SIFS + data_duration + SIFS + ack_duration;
+		// NAV, from the ICF start (as every NAV): ICF + SIFS + ICR + SIFS + DATA + SIFS + ACK
+		// (the STA is already on the NPCA channel: no switch within the exchange)
+		current_nav_time = current_tx_duration + SIFS + (double)NPCA_ICR_DURATION_US * MICRO_VALUE
+			+ SIFS + data_duration + SIFS + ack_duration;
 		current_nav_time = FixTimeOffset(current_nav_time, 13, 12);
 		time_rand_value = 0;
 		int _rand_npca_icf (2 + rand() % (MAX_NUM_RAND_TIME-2));
 		time_rand_value = (double)_rand_npca_icf * MAX_DIFFERENCE_SAME_TIME/MAX_NUM_RAND_TIME;
 		time_rand_value = FixTimeOffset(time_rand_value, 13, 12);
 		current_nav_time = current_nav_time - time_rand_value;
-		// ICF broadcast on full BSS BW so STA detects it on primary channel
-		int _npca_icf_left  = current_left_channel;
-		int _npca_icf_right = current_right_channel;
-		current_left_channel  = node_params.min_channel_allowed;
-		current_right_channel = node_params.max_channel_allowed;
+		// ICF on the NPCA channels only (set by EndNpcaBackoff): the BSS primary is busy with
+		// the OBSS PPDU that triggered NPCA, and the STAs listen on the NPCA primary.
 		icf_notification = GenerateNotification(PACKET_TYPE_NPCA_ICF, current_destination_id,
-			last_packet_generated_id, limited_num_packets_aggregated,
+			(buffer.QueueSize() > 0) ? buffer.GetFirstPacket().packet_id : last_packet_generated_id,
+			limited_num_packets_aggregated,
 			SimTime(), current_tx_duration);
-		current_left_channel  = _npca_icf_left;
-		current_right_channel = _npca_icf_right;
+		npca_txop_active = 1;
 		sr_state.flag_change_in_tx_power = FALSE;
 		ScheduleTransmission(PACKET_TYPE_NPCA_ICF);
 
+	} else if (exchange_sequence.frame_types[0] == PACKET_TYPE_DSO_ICF && dso_mu_active) {
+
+		DsoMuPrepareIcf();
+
 	} else if (exchange_sequence.frame_types[0] == PACKET_TYPE_DSO_ICF) {
 
-		// DSO ICF phase: send ICF on full BSS BW, carry DSO subband info
+		// DSO ICF, sent over the channels won by the channel access, from P20 to the DSO
+		// subband (busy channels in between punctured; range set at the top of this function). Its padding (DSO padding delay) lets the STA
+		// switch to the DSO subband before the ICR, sent SIFS after the ICF end.
 		node_state = STATE_TX_DSO_ICF;
-		current_tx_duration = (double)DSO_ICF_DURATION_US * MICRO_VALUE;
+		current_tx_duration = (double)(DSO_ICF_DURATION_US + DSO_SWITCH_TIME_US) * MICRO_VALUE;
 
-		// Recompute data/ack durations for the DSO secondary subband width (narrower than AP BW)
+		// Plan the DATA for the DSO subband (narrower than the range planned above, which is
+		// the primary range): A-MPDU and caps as in the DATA phase, so that the ICF NAV covers
+		// the DATA actually sent
 		{
 			int _dso_nch = dso_channels_for_tx[1] - dso_channels_for_tx[0] + 1;
-			int _dso_mcs = mcs_per_node[ix_mcs_per_node][(int)log2((double)_dso_nch)];
+			int _dso_mcs = mcs_per_node[ix_mcs_per_node][(int)log2((double)(current_right_channel - current_left_channel + 1))];	// PPDU width: power spread over it
+			if (_dso_mcs <= 0) _dso_mcs = MODULATION_BPSK_1_2;
 			double _dso_bpsy = GetNumberSubcarriers(_dso_nch)
 				* Mcs_array::modulation_bits[_dso_mcs - 1]
 				* Mcs_array::coding_rates[_dso_mcs - 1]
 				* IEEE_AX_SU_SPATIAL_STREAMS;
+			limited_num_packets_aggregated = FindMaximumPacketsAggregated
+				(current_num_packets_aggregated, node_params.frame_length, _dso_bpsy);
 			ComputeFramesDuration(&rts_duration, &cts_duration, &data_duration, &ack_duration,
 				_dso_nch, _dso_mcs, limited_num_packets_aggregated,
 				node_params.frame_length, _dso_bpsy);
+			double _dso_pre = (double)(DSO_ICF_DURATION_US + DSO_SWITCH_TIME_US
+				+ DSO_ICR_DURATION_US) * MICRO_VALUE + 2.0 * SIFS;
+			double _dso_cap = IEEE_AX_MAX_PPDU_DURATION - _dso_pre - SIFS - ack_duration;
+			if (_dso_cap < 0.0) _dso_cap = 0.0;
+			while (limited_num_packets_aggregated > 1 && data_duration > _dso_cap) {
+				--limited_num_packets_aggregated;
+				ComputeFramesDuration(&rts_duration, &cts_duration, &data_duration, &ack_duration,
+					_dso_nch, _dso_mcs, limited_num_packets_aggregated,
+					node_params.frame_length, _dso_bpsy);
+			}
 		}
 
-		// NAV: ICR wait + SIFS + data + SIFS + ack (data_duration now reflects DSO subband BW)
-		double _dso_pre2 = (double)(DSO_SWITCH_TIME_US + DSO_ICR_DURATION_US) * MICRO_VALUE;
-		current_nav_time = SIFS + _dso_pre2 + SIFS + data_duration + SIFS + ack_duration;
+		// NAV, from the ICF start (as every NAV): ICF (padding included) + SIFS + ICR + SIFS + DATA + SIFS + ACK
+		current_nav_time = current_tx_duration + SIFS + (double)DSO_ICR_DURATION_US * MICRO_VALUE
+			+ SIFS + data_duration + SIFS + ack_duration;
 		current_nav_time = FixTimeOffset(current_nav_time, 13, 12);
 
 		time_rand_value = 0;
@@ -1119,13 +1210,11 @@ void Node :: PrepareNewTransmission() {
 		time_rand_value = FixTimeOffset(time_rand_value, 13, 12);
 		current_nav_time = current_nav_time - time_rand_value;
 
-		// ICF covers full BSS BW so other nodes can set NAV
-		current_left_channel  = node_params.min_channel_allowed;
-		current_right_channel = node_params.max_channel_allowed;
-
 		icf_notification = GenerateNotification(PACKET_TYPE_DSO_ICF, current_destination_id,
-			last_packet_generated_id, limited_num_packets_aggregated,
+			(buffer.QueueSize() > 0) ? buffer.GetFirstPacket().packet_id : last_packet_generated_id,
+			limited_num_packets_aggregated,
 			SimTime(), current_tx_duration);
+		icf_notification.tx_info.pp_punctured_bitmap = pp_punctured_bitmap;
 		icf_notification.tx_info.dso_tx           = 1;
 		icf_notification.tx_info.dso_subband_left  = dso_channels_for_tx[0];
 		icf_notification.tx_info.dso_subband_right = dso_channels_for_tx[1];
@@ -1402,38 +1491,117 @@ void Node :: EndBackoff(trigger_t &){
 	PrintOrWriteChannelForTx(WRITE_LOG, node_params.save_node_logs, node_params.print_node_logs, node_logger,
 		channels_for_tx);
 
-	// DSO: post-backoff secondary subband redirect
+	// DSO. Multi-user DSO is tried first (DsoMuSchedule); otherwise, single-user DSO: the
+	// STAs are served in round robin, one per TXOP. Every STA
+	// operates on its primary subband (the one containing the BSS primary). A DSO STA is
+	// served on its DSO subband (DSO exchange: ICF, ICR, DATA, ACK) when the subband is idle and
+	// wider than what its primary subband offers now (e.g., part of it is busy); the DSO PPDUs
+	// span from P20 to the subband, the busy channels in between punctured
+	// and P20 occupied. Otherwise, it is served on its primary subband. A STA that
+	// is still switching back from its last DSO exchange is skipped.
 	dso_tx_flag = 0;
-	if (dso_enabled && !wlan.mapc_enabled && channels_for_tx[0] != TX_NOT_POSSIBLE) {
+	dso_mu_active = 0;
+	dso_mu_num_users = 0;
+	// Multi-user DSO first: several STAs together, at least one on its DSO subband (DsoMuSchedule)
+	int dso_mu_scheduled = 0;
+	if (dso_enabled && node_params.node_type == NODE_TYPE_AP && !wlan.mapc_enabled
+			&& channels_for_tx[0] != TX_NOT_POSSIBLE) {
+		dso_mu_scheduled = DsoMuSchedule();
+	}
+	if (!dso_mu_scheduled && dso_enabled && node_params.node_type == NODE_TYPE_AP && !wlan.mapc_enabled
+			&& channels_for_tx[0] != TX_NOT_POSSIBLE) {
+		int _free[NUM_CHANNELS_KOMONDOR];
+		for (int _c = 0; _c < NUM_CHANNELS_KOMONDOR; ++_c) _free[_c] = channels_free[_c];
+		int _prim = node_params.current_primary_channel;
 		int _n_stas = wlan.num_stas;
+		int _served = 0;
+		int _no_traffic = 0;
 		for (int _i = 0; _i < _n_stas; ++_i) {
 			int _idx = (dso_rr_idx + _i) % _n_stas;
 			int _cand = wlan.list_sta_id[_idx];
 			if (node_params.traffic_model != TRAFFIC_FULL_BUFFER_NO_DIFFERENTIATION
-					&& buffer.QueueSize() == 0)
+					&& buffer.QueueSize() == 0) {
+				_no_traffic = 1;
 				break;
+			}
+			std::map<int,double>::iterator _av = dso_sta_available_at.find(_cand);
+			if (_av != dso_sta_available_at.end() && _av->second > SimTime()) {
+				LOGS(node_params.save_node_logs, node_logger.file,
+					"%.15f;N%d;S%d;%s;%s DSO: N%d still switching back from its DSO subband (until %.9f)\n",
+					SimTime(), node_params.node_id, node_state, LOG_F02, LOG_LVL2, _cand, _av->second);
+				continue;
+			}
 			int _s_min, _s_max;
 			wlan.GetStaChannelBounds(_cand, &_s_min, &_s_max);
 			if (_s_min < 0) _s_min = node_params.min_channel_allowed;
 			if (_s_max < 0) _s_max = node_params.max_channel_allowed;
-			// Only attempt DSO if STA bandwidth is strictly smaller than AP bandwidth
-			int _sta_bw = _s_max - _s_min + 1;
-			int _ap_bw  = node_params.max_channel_allowed - node_params.min_channel_allowed + 1;
-			if (_sta_bw >= _ap_bw) continue;
-			GetTxChannelsByDSO(dso_channels_for_tx, &dso_tx_flag,
-					node_params.min_channel_allowed, node_params.max_channel_allowed,
-					node_params.current_primary_channel,
-					_s_min, _s_max, &channel_power, current_pd);
-			if (dso_tx_flag == 1) {
-				current_destination_id = _cand;
-				dso_rr_idx = (_idx + 1) % _n_stas;
-				exchange_sequence = IEEE_802_11_DSO;
+			if (_s_min > _prim || _prim > _s_max) {
 				LOGS(node_params.save_node_logs, node_logger.file,
-					"%.15f;N%d;S%d;%s;%s DSO: selected N%d on secondary [%d,%d]\n",
-					SimTime(), node_params.node_id, node_state, LOG_F02, LOG_LVL2,
-					_cand, dso_channels_for_tx[0], dso_channels_for_tx[1]);
-				break;
+					"%.15f;N%d;S%d;%s;%s DSO: N%d does not operate on the BSS primary [%d,%d]: not served\n",
+					SimTime(), node_params.node_id, node_state, LOG_F02, LOG_LVL2, _cand, _s_min, _s_max);
+				continue;
 			}
+			// Transmission on the primary subband, capped to the STA bandwidth
+			int _e_min = (_s_min > eff_min_channel) ? _s_min : eff_min_channel;
+			int _e_max = (_s_max < eff_max_channel) ? _s_max : eff_max_channel;
+			pp_punctured_bitmap = 0;
+			channel_access_policy.checkAndSelectChannels(
+				_prim, node_params.pifs_activated,
+				channels_free, _e_min, _e_max,
+				&channel_power, effective_pd, timestamp_channel_becomes_free, SimTime(), PIFS,
+				node_params.current_dcb_policy, NUM_CHANNELS_KOMONDOR, channel_aggregation_cca_model,
+				channels_for_tx, &pp_punctured_bitmap);
+			int _w_normal = 0;
+			if (channels_for_tx[0] != TX_NOT_POSSIBLE)
+				for (int _c = 0; _c < NUM_CHANNELS_KOMONDOR; ++_c)
+					if (channels_for_tx[_c] == TRUE) ++_w_normal;
+			// DSO on the DSO subband if idle and wider than the primary-subband allocation
+			int _dso_ok = 0;
+			int _sl, _sr, _pl, _pr;
+			if (wlan.IsStaDsoEnabled(_cand)
+					&& GetDsoSubband(_s_min, _s_max, &_sl, &_sr, &_pl, &_pr)
+					&& (_sr - _sl + 1) > _w_normal) {
+				int _sub_idle = 1;
+				for (int _c = _sl; _c <= _sr; ++_c) if (!_free[_c]) _sub_idle = 0;
+				int _punct = 0, _n_punct = 0;
+				for (int _c = _pl; _c <= _pr; ++_c) {
+					if (_c == _prim || (_c >= _sl && _c <= _sr)) continue;
+					if (!_free[_c]) { _punct |= (1 << _c); ++_n_punct; }
+				}
+				if (_sub_idle && _free[_prim] && _n_punct <= PP_MAX_PUNCTURED) {
+					for (int _c = 0; _c < NUM_CHANNELS_KOMONDOR; ++_c) {
+						channels_for_tx[_c] = (_c >= _pl && _c <= _pr && !(_punct & (1 << _c))) ? TRUE : FALSE;
+						dso_span_channels[_c] = channels_for_tx[_c];
+					}
+					pp_punctured_bitmap = _punct;
+					dso_span_pp_bitmap  = _punct;
+					dso_channels_for_tx[0] = _sl;
+					dso_channels_for_tx[1] = _sr;
+					dso_tx_flag = 1;
+					exchange_sequence = IEEE_802_11_DSO;
+					_dso_ok = 1;
+					LOGS(node_params.save_node_logs, node_logger.file,
+						"%.15f;N%d;S%d;%s;%s DSO: N%d served on its DSO subband [%d,%d] (primary subband offers %d channel(s)); PPDU on [%d,%d], punctured bitmap 0x%x\n",
+						SimTime(), node_params.node_id, node_state, LOG_F02, LOG_LVL2,
+						_cand, _sl, _sr, _w_normal, _pl, _pr, _punct);
+				}
+			}
+			if (!_dso_ok && channels_for_tx[0] == TX_NOT_POSSIBLE) continue;
+			if (!_dso_ok) {
+				LOGS(node_params.save_node_logs, node_logger.file,
+					"%.15f;N%d;S%d;%s;%s DSO: N%d served on its primary subband within [%d,%d]\n",
+					SimTime(), node_params.node_id, node_state, LOG_F02, LOG_LVL2, _cand, _e_min, _e_max);
+			}
+			current_destination_id = _cand;
+			dso_rr_idx = (_idx + 1) % _n_stas;
+			_served = 1;
+			break;
+		}
+		if (!_served && !_no_traffic) {
+			LOGS(node_params.save_node_logs, node_logger.file,
+				"%.15f;N%d;S%d;%s;%s DSO: no STA can be served now\n",
+				SimTime(), node_params.node_id, node_state, LOG_F02, LOG_LVL2);
+			channels_for_tx[0] = TX_NOT_POSSIBLE;
 		}
 	}
 
@@ -1693,6 +1861,17 @@ void Node :: MyTxFinished(trigger_t &){
 			break;
 		}
 
+		case STATE_TX_NPCA_ICR:{	// NPCA/DSO ICR sent: the AP's DATA follows after SIFS
+			outportSelfFinishTX(icr_notification);
+			node_state = STATE_WAIT_DATA;
+			time_to_trigger = SimTime() + SIFS + TIME_OUT_EXTRA_TIME;
+			trigger_DATA_timeout.Set(FixTimeOffset(time_to_trigger, 13, 12));
+			LOGS(node_params.save_node_logs, node_logger.file,
+				"%.15f;N%d;S%d;%s;%s ICR sent; waiting for DATA from N%d\n",
+				SimTime(), node_params.node_id, node_state, LOG_G00, LOG_LVL2, current_destination_id);
+			break;
+		}
+
 		case STATE_TX_ICR:{		// ICR sent (wait for MU-RTS/TXS or TF)
 			outportSelfFinishTX(icr_notification);
 			int icr_rejected = FALSE;
@@ -1809,21 +1988,61 @@ void Node :: MyTxFinished(trigger_t &){
 		}
 
 		case STATE_TX_DSO_ICF:{
+			if (dso_mu_active) {
+				// Multi-user DSO: the ICRs come on the RUs of the users, all SIFS after the ICF
+				// end; the AP keeps its primary (each ICR is checked on its own RU, DsoMuRxStart)
+				Notification _mu_icf_fin = icf_notification;
+				_mu_icf_fin.tx_duration = TX_DURATION_NONE;
+				_mu_icf_fin.timestamp = SimTime();
+				outportSelfFinishTX(_mu_icf_fin);
+				for (int _k = 0; _k < dso_mu_num_users; ++_k) dso_mu_rx_state[_k] = DSO_MU_RX_NONE;
+				// ICR timeout, as in single-user DSO: cancelled when a decodable ICR starts
+				time_to_trigger = SimTime() + SIFS + TIME_OUT_EXTRA_TIME;
+				trigger_CTS_timeout.Set(FixTimeOffset(time_to_trigger, 13, 12));
+				node_state = STATE_RX_DSO_ICR;
+				LOGS(node_params.save_node_logs, node_logger.file,
+					"%.15f;N%d;S%d;%s;%s DSO MU: ICF sent; waiting for the ICRs of %d user(s)\n",
+					SimTime(), node_params.node_id, node_state, LOG_G00, LOG_LVL2, dso_mu_num_users);
+				break;
+			}
 			Notification _dso_icf_fin = GenerateNotification(PACKET_TYPE_DSO_ICF, current_destination_id,
 				icf_notification.packet_id, limited_num_packets_aggregated, SimTime(), TX_DURATION_NONE);
+			_dso_icf_fin.tx_info.pp_punctured_bitmap = icf_notification.tx_info.pp_punctured_bitmap;
 			_dso_icf_fin.tx_info.dso_tx           = 1;
 			_dso_icf_fin.tx_info.dso_subband_left  = dso_channels_for_tx[0];
 			_dso_icf_fin.tx_info.dso_subband_right = dso_channels_for_tx[1];
 			outportSelfFinishTX(_dso_icf_fin);
-			time_to_trigger = SimTime() + SIFS
-				+ (double)DSO_SWITCH_TIME_US * MICRO_VALUE
-				+ (double)DSO_ICR_DURATION_US * MICRO_VALUE;
-			trigger_dso_icr_timeout.Set(FixTimeOffset(time_to_trigger, 13, 12));
+			// The ICR (and later the ACK) comes on the DSO subband only: receive there until the
+			// end of the exchange (RestartNode restores the BSS primary)
+			dso_ap_stored_primary = node_params.current_primary_channel;
+			SetPrimaryChannel(dso_channels_for_tx[0]);
+			dso_ap_on_subband = 1;
+			icr_rx_decodable = 0;
+			// ICR timeout (as the CTS timeout): the ICR starts SIFS after the ICF end; cancelled
+			// at the start of a decodable ICR (CtsTimeout handles the failure)
+			time_to_trigger = SimTime() + SIFS + TIME_OUT_EXTRA_TIME;
+			trigger_CTS_timeout.Set(FixTimeOffset(time_to_trigger, 13, 12));
 			node_state = STATE_RX_DSO_ICR;
+			LOGS(node_params.save_node_logs, node_logger.file,
+				"%.15f;N%d;S%d;%s;%s DSO: ICF sent; waiting for the ICR of N%d on [%d,%d]\n",
+				SimTime(), node_params.node_id, node_state, LOG_G00, LOG_LVL2, current_destination_id,
+				dso_channels_for_tx[0], dso_channels_for_tx[1]);
 			break;
 		}
 
 		case STATE_TX_DATA_DSO:{
+			if (dso_mu_active) {
+				// Multi-user DSO: the BAs come on the RUs of the users, all SIFS after the DATA
+				Notification _mu_data_fin = data_notification;
+				_mu_data_fin.tx_duration = TX_DURATION_NONE;
+				_mu_data_fin.timestamp = SimTime();
+				outportSelfFinishTX(_mu_data_fin);
+				for (int _k = 0; _k < dso_mu_num_users; ++_k) dso_mu_rx_state[_k] = DSO_MU_RX_NONE;
+				time_to_trigger = SimTime() + SIFS + TIME_OUT_EXTRA_TIME;
+				trigger_ACK_timeout.Set(FixTimeOffset(time_to_trigger, 13, 12));
+				node_state = STATE_WAIT_ACK_DSO;
+				break;
+			}
 			Notification _dso_data_fin = GenerateNotification(PACKET_TYPE_DATA, current_destination_id,
 				data_notification.packet_id, data_notification.tx_info.num_packets_aggregated,
 				data_notification.timestamp_generated, TX_DURATION_NONE);
@@ -1847,35 +2066,801 @@ void Node :: MyTxFinished(trigger_t &){
 };
 
 /**
- * DsoIcrTimeout: fires after DSO ICF + STA switch time + ICR duration.
- * AP switches channel range to the DSO secondary subband and sends DATA.
+ * SetPrimaryChannel: change of the primary channel the node operates/receives on (NPCA and
+ * DSO switches and switch backs). power_received_per_node only holds the transmissions that
+ * cover the primary (interference for the SINR), so it is rebuilt for the new primary from
+ * the transmissions still on the air (otherwise it keeps those of the old primary).
  */
-void Node :: DsoIcrTimeout(trigger_t &){
-
-	LOGS(node_params.save_node_logs, node_logger.file,
-		"%.15f;N%d;S%d;%s;%s DsoIcrTimeout: switching to DSO subband [%d,%d]\n",
-		SimTime(), node_params.node_id, node_state, LOG_F00, LOG_LVL1,
-		dso_channels_for_tx[0], dso_channels_for_tx[1]);
-
-	// Switch channel range to DSO secondary subband (dso_channels_for_tx[0..1] = {left,right})
-	{
-		int _dl = dso_channels_for_tx[0];
-		int _dr = dso_channels_for_tx[1];
-		for (int _c = 0; _c < NUM_CHANNELS_KOMONDOR; ++_c)
-			channels_for_tx[_c] = (_c >= _dl && _c <= _dr) ? TRUE : FALSE;
-		current_left_channel  = _dl;
-		current_right_channel = _dr;
+void Node :: SetPrimaryChannel(int primary_channel) {
+	node_params.current_primary_channel = primary_channel;
+	power_received_per_node.clear();
+	std::map<int,Notification>::iterator _it;
+	for (_it = ongoing_tx_notification.begin(); _it != ongoing_tx_notification.end(); ++_it) {
+		UpdatePowerSensedPerNode(primary_channel, power_received_per_node, _it->second,
+			node_params.central_frequency, node_params.path_loss_model,
+			received_power_array[_it->first], TX_INITIATED,
+			node_params.x, node_params.y, node_params.z);
 	}
+}
 
+/**
+ * DsoSwitchBack (DSO STA): end of the switching back delay after the DSO exchange: back on the primary subband.
+ */
+void Node :: DsoSwitchBack(trigger_t &){
+	if (!dso_sta_on_subband) return;
+	LOGS(node_params.save_node_logs, node_logger.file,
+		"%.15f;N%d;S%d;%s;%s DSO: switched back to the primary subband (primary ch%d)\n",
+		SimTime(), node_params.node_id, node_state, LOG_F00, LOG_LVL1, dso_sta_stored_primary);
+	SetPrimaryChannel(dso_sta_stored_primary);
+	dso_sta_on_subband = 0;
+	current_left_channel  = node_params.min_channel_allowed;
+	current_right_channel = node_params.max_channel_allowed;
+}
+
+/**
+ * GetDsoSubband: DSO subband of a DSO STA operating on [sta_min, sta_max]:
+ *  - 20 MHz-only STA: the secondary 20 MHz channel (PPDU of 40 MHz: P20 + S20)
+ *  - 80 MHz STA in a BSS of 160 MHz or wider: the secondary 80 MHz channel
+ *    (with 320 MHz, the AP could assign any 80 MHz outside P80; the S80 is used)
+ *  - 160 MHz STA in a 320 MHz BSS: the secondary 160 MHz channel
+ * The STA must operate on its primary subband (aligned, containing the BSS primary). The
+ * DSO PPDUs span the aligned block of twice the STA bandwidth containing both.
+ * Returns 1 and the subband/span bounds, or 0 if the STA has no DSO subband.
+ */
+int Node :: GetDsoSubband(int sta_min, int sta_max, int *sub_l, int *sub_r, int *span_l, int *span_r) {
+	int prim = node_params.current_primary_channel;
+	int w = sta_max - sta_min + 1;
+	int ap_w = node_params.max_channel_allowed - node_params.min_channel_allowed + 1;
+	if (sta_min > prim || sta_max < prim) return 0;
+	if (w != 1 && w != 4 && w != 8) return 0;	// 40 MHz STAs cannot be DSO STAs
+	if (sta_min % w != 0) return 0;
+	if (w == 1 && ap_w < 2) return 0;
+	if (w == 4 && ap_w < 8) return 0;
+	if (w == 8 && ap_w < 16) return 0;
+	*sub_l = sta_min ^ w;		// sibling block of the same size
+	*sub_r = *sub_l + w - 1;
+	if (*sub_l < node_params.min_channel_allowed || *sub_r > node_params.max_channel_allowed) return 0;
+	*span_l = (sta_min < *sub_l) ? sta_min : *sub_l;
+	*span_r = *span_l + 2 * w - 1;
+	return 1;
+}
+
+/**
+ * DsoStaStartExchange (DSO STA): end of a decodable DSO ICF of its AP. The STA switches to the
+ * DSO subband (within the ICF padding), runs carrier sense (energy detection on
+ * the 20 MHz channels of its RU; it is not in NAV, as it is in SENSING) and, if idle, sends the
+ * ICR on the DSO subband SIFS after the ICF end. If busy, no ICR: the
+ * exchange ends and the STA switches back.
+ */
+void Node :: DsoStaStartExchange(const Notification &notification) {
+	// RU of the STA (its DSO subband; with multi-user DSO, possibly an RU of its primary subband)
+	int _sl = notification.tx_info.dso_subband_left;
+	int _sr = notification.tx_info.dso_subband_right;
+	int _prim = node_params.current_primary_channel;
+	int _on_dso = (_sl < node_params.min_channel_allowed || _sr > node_params.max_channel_allowed);
+	if (_on_dso) {
+		if (!dso_sta_on_subband) dso_sta_stored_primary = _prim;
+		trigger_dso_switch_back.Cancel();
+		dso_sta_on_subband = 1;
+		SetPrimaryChannel(_sl);
+	} else if (_prim < _sl || _prim > _sr) {
+		// RU of the primary subband without P20: no switch, it receives on the RU
+		if (!dso_sta_ru_moved) dso_sta_stored_primary = _prim;
+		dso_sta_ru_moved = 1;
+		SetPrimaryChannel(_sl);
+	}
+	int _cs_idle = 1;
+	double _ed = ConvertPower(DBM_TO_PW, DSO_UL_MU_CS_ED_DBM);
+	for (int _c = _sl; _c <= _sr; ++_c) if (channel_power[_c] > _ed) _cs_idle = 0;
+	if (!_cs_idle) {
+		LOGS(node_params.save_node_logs, node_logger.file,
+			"%.15f;N%d;S%d;%s;%s DSO: ICF from N%d done; carrier sense busy on [%d,%d]: no ICR\n",
+			SimTime(), node_params.node_id, node_state, LOG_F02, LOG_LVL2,
+			notification.source_id, _sl, _sr);
+		if (_on_dso) {
+			trigger_dso_switch_back.Set(FixTimeOffset(SimTime() + SIFS + SLOT_TIME
+				+ (double)(DSO_RX_PHY_START_DELAY_US + DSO_SWITCH_BACK_DELAY_US) * MICRO_VALUE, 13, 12));
+		} else if (dso_sta_ru_moved) {
+			SetPrimaryChannel(dso_sta_stored_primary);
+			dso_sta_ru_moved = 0;
+		}
+		return;
+	}
+	current_destination_id = notification.source_id;
+	current_left_channel  = _sl;
+	current_right_channel = _sr;
+	node_state = STATE_TX_NPCA_ICR;		// ICR state shared with NPCA (send ICR, then wait for DATA)
+	current_tx_duration = (double)DSO_ICR_DURATION_US * MICRO_VALUE;
+	icr_notification = GenerateNotification(PACKET_TYPE_DSO_ICR,
+		current_destination_id, notification.packet_id, 0, SimTime(), current_tx_duration);
+	icr_notification.tx_info.dso_tx = 1;
+	icr_notification.tx_info.dso_subband_left  = _sl;
+	icr_notification.tx_info.dso_subband_right = _sr;
+	LOGS(node_params.save_node_logs, node_logger.file,
+		"%.15f;N%d;S%d;%s;%s DSO: ICF from N%d done; %s [%d,%d]; sending ICR after SIFS\n",
+		SimTime(), node_params.node_id, node_state, LOG_F02, LOG_LVL2,
+		current_destination_id, _on_dso ? "switched to the DSO subband" : "RU on the primary subband", _sl, _sr);
+	time_to_trigger = SimTime() + SIFS;
+	trigger_SIFS.Set(FixTimeOffset(time_to_trigger, 13, 12));
+}
+
+/**
+ * CheckIcrDecodable (AP, waiting for a DSO/NPCA ICR): start of the ICR of the STA. Its SINR is
+ * checked as for any frame (the AP receives on the ICR channels: DSO subband / NPCA primary).
+ */
+void Node :: CheckIcrDecodable(const Notification &notification) {
+	power_rx_interest = power_received_per_node[notification.source_id];
+	ComputeMaxInterference(&max_pw_interference, &channel_max_interference,
+		notification, node_state, power_received_per_node, &channel_power);
+	current_sinr = UpdateSINR(power_rx_interest, max_pw_interference);
+	loss_reason = IsPacketLost(node_params.current_primary_channel, notification, notification,
+		current_sinr, node_params.capture_effect, current_pd,
+		power_rx_interest, node_params.constant_per, node_params.node_id, node_params.capture_effect_model);
+	icr_rx_decodable = (loss_reason == PACKET_NOT_LOST);
+	LOGS(node_params.save_node_logs, node_logger.file,
+		"%.15f;N%d;S%d;%s;%s ICR from N%d %s (SINR = %.2f dB, reason %d)\n",
+		SimTime(), node_params.node_id, node_state, LOG_D16, LOG_LVL3, notification.source_id,
+		icr_rx_decodable ? "can be decoded" : "CANNOT be decoded",
+		ConvertPower(LINEAR_TO_DB, current_sinr), loss_reason);
+}
+
+/**
+ * DsoMuSchedule (AP, EndBackoff): multi-user DSO (DL MU PPDU, RUs of 20 MHz
+ * channels). The DSO STAs that can be served now are taken in round-robin order (a STA still
+ * switching back from its DSO subband is skipped):
+ *  1) an 80/160 MHz STA gets its whole DSO subband if it is idle (one STA per subband);
+ *  2) the other STAs, narrowest first, get the widest idle aligned block of their primary
+ *     subband not taken yet (the one with P20 if possible); a 20 MHz-only STA whose P20 is
+ *     taken gets its DSO subband (S20) instead, if idle.
+ * Used only if at least 2 STAs are served and at least one is on its DSO subband (otherwise,
+ * single-user DSO, see EndBackoff). The PPDUs (ICF, DATA) span the smallest aligned block with
+ * P20 and every RU; busy channels in it are punctured (at most PP_MAX_PUNCTURED; P20 idle).
+ * Idle channels without user are transmitted too (no data), so P20 is always occupied.
+ * Returns 1 if a multi-user exchange was planned (dso_mu_*, channels_for_tx).
+ */
+int Node :: DsoMuSchedule() {
+	dso_mu_active = 0;
+	dso_mu_num_users = 0;
+	if (node_params.traffic_model != TRAFFIC_FULL_BUFFER_NO_DIFFERENTIATION && buffer.QueueSize() < 2) return 0;
+	int prim = node_params.current_primary_channel;
+	int ap_min = node_params.min_channel_allowed, ap_max = node_params.max_channel_allowed;
+	int owner[NUM_CHANNELS_KOMONDOR];
+	for (int c = 0; c < NUM_CHANNELS_KOMONDOR; ++c) owner[c] = -1;
+	// Candidates, in round-robin order
+	std::vector<int> cand, cmin, cmax;
+	for (int i = 0; i < wlan.num_stas; ++i) {
+		int sta = wlan.list_sta_id[(dso_rr_idx + i) % wlan.num_stas];
+		if (!wlan.IsStaDsoEnabled(sta)) continue;
+		std::map<int,double>::iterator av = dso_sta_available_at.find(sta);
+		if (av != dso_sta_available_at.end() && av->second > SimTime()) continue;
+		int s_min, s_max;
+		wlan.GetStaChannelBounds(sta, &s_min, &s_max);
+		if (s_min < 0) s_min = ap_min;
+		if (s_max < 0) s_max = ap_max;
+		if (s_min > prim || prim > s_max || s_min < ap_min || s_max > ap_max) continue;
+		cand.push_back(sta);
+		cmin.push_back(s_min);
+		cmax.push_back(s_max);
+	}
+	int n_cand = (int) cand.size();
+	if (n_cand < 2) return 0;
+	std::vector<int> ru_l(n_cand, -1), ru_r(n_cand, -1), on_dso(n_cand, 0);
+	int n_dso = 0;
+	// 1) 80/160 MHz STAs on their DSO subband
+	for (int k = 0; k < n_cand; ++k) {
+		int sl, sr, pl, pr;
+		if (cmax[k] - cmin[k] + 1 < 4) continue;
+		if (!GetDsoSubband(cmin[k], cmax[k], &sl, &sr, &pl, &pr)) continue;
+		int ok = 1;
+		for (int c = sl; c <= sr; ++c) if (!channels_free[c] || owner[c] >= 0) ok = 0;
+		if (!ok) continue;
+		for (int c = sl; c <= sr; ++c) owner[c] = k;
+		ru_l[k] = sl; ru_r[k] = sr; on_dso[k] = 1; ++n_dso;
+	}
+	// 2) The others on their primary subband, narrowest first (stable)
+	std::vector<int> order;
+	for (int k = 0; k < n_cand; ++k) {
+		if (ru_l[k] >= 0) continue;
+		size_t pos = order.size();
+		while (pos > 0 && (cmax[order[pos - 1]] - cmin[order[pos - 1]]) > (cmax[k] - cmin[k])) --pos;
+		order.insert(order.begin() + pos, k);
+	}
+	for (size_t j = 0; j < order.size(); ++j) {
+		int k = order[j];
+		for (int w = cmax[k] - cmin[k] + 1; w >= 1 && ru_l[k] < 0; w /= 2) {
+			int best = -1;
+			for (int b = cmin[k]; b + w - 1 <= cmax[k]; b += w) {
+				int ok = 1;
+				for (int c = b; c < b + w; ++c) if (!channels_free[c] || owner[c] >= 0) ok = 0;
+				if (!ok) continue;
+				if (best < 0 || (b <= prim && prim < b + w)) best = b;
+			}
+			if (best >= 0) {
+				for (int c = best; c < best + w; ++c) owner[c] = k;
+				ru_l[k] = best; ru_r[k] = best + w - 1;
+			}
+		}
+		// 20 MHz-only STA whose P20 is taken: its DSO subband (S20)
+		int sl, sr, pl, pr;
+		if (ru_l[k] < 0 && cmax[k] == cmin[k]
+				&& GetDsoSubband(cmin[k], cmax[k], &sl, &sr, &pl, &pr)
+				&& channels_free[sl] && owner[sl] < 0) {
+			owner[sl] = k;
+			ru_l[k] = sl; ru_r[k] = sr; on_dso[k] = 1; ++n_dso;
+		}
+	}
+	// Users, in round-robin order (without full buffer, at most one per queued packet)
+	int max_users = MAX_DSO_MU_USERS;
+	if (node_params.traffic_model != TRAFFIC_FULL_BUFFER_NO_DIFFERENTIATION && buffer.QueueSize() < max_users)
+		max_users = buffer.QueueSize();
+	int n_users = 0;
+	int lo = prim, hi = prim;
+	for (int k = 0; k < n_cand && n_users < max_users; ++k) {
+		if (ru_l[k] < 0) continue;
+		dso_mu_sta[n_users] = cand[k];
+		dso_mu_ru_left[n_users] = ru_l[k];
+		dso_mu_ru_right[n_users] = ru_r[k];
+		dso_mu_on_dso_subband[n_users] = on_dso[k];
+		if (ru_l[k] < lo) lo = ru_l[k];
+		if (ru_r[k] > hi) hi = ru_r[k];
+		++n_users;
+	}
+	int n_dso_users = 0;
+	for (int u = 0; u < n_users; ++u) n_dso_users += dso_mu_on_dso_subband[u];
+	if (n_users < 2 || n_dso_users == 0) return 0;
+	// PPDU span: smallest aligned block with P20 and every RU
+	int w = 1;
+	while ((lo / w) * w + w - 1 < hi) w *= 2;
+	int span_l = (lo / w) * w, span_r = span_l + w - 1;
+	if (span_l < ap_min || span_r > ap_max || !channels_free[prim]) return 0;
+	int punct = 0, n_punct = 0;
+	for (int c = span_l; c <= span_r; ++c) {
+		if (!channels_free[c]) { punct |= (1 << c); ++n_punct; }
+	}
+	if (n_punct > PP_MAX_PUNCTURED) return 0;
+	// Commit
+	for (int c = 0; c < NUM_CHANNELS_KOMONDOR; ++c) {
+		channels_for_tx[c] = (c >= span_l && c <= span_r && !(punct & (1 << c))) ? TRUE : FALSE;
+		dso_span_channels[c] = channels_for_tx[c];
+	}
+	pp_punctured_bitmap = punct;
+	dso_span_pp_bitmap = punct;
+	dso_mu_num_users = n_users;
+	for (int u = 0; u < n_users; ++u) {
+		// The AP's power is spread over the whole PPDU: the SNR on an RU is that of a
+		// transmission over the span, so the MCS is the one the STA reported for that width
+		int mcs = mcs_per_node[dso_mu_sta[u] - wlan.list_sta_id[0]][(int)log2((double)(span_r - span_l + 1))];
+		dso_mu_mcs[u] = (mcs > 0) ? mcs : MODULATION_BPSK_1_2;
+		dso_mu_rx_state[u] = DSO_MU_RX_NONE;
+	}
+	for (int u = 0; u < n_users; ++u) {
+		if (!dso_mu_on_dso_subband[u]) continue;
+		dso_channels_for_tx[0] = dso_mu_ru_left[u];
+		dso_channels_for_tx[1] = dso_mu_ru_right[u];
+		break;
+	}
+	dso_mu_active = 1;
+	dso_tx_flag = 1;
+	exchange_sequence = IEEE_802_11_DSO;
+	current_destination_id = dso_mu_sta[0];
+	dso_rr_idx = (dso_rr_idx + 1) % wlan.num_stas;
+	if (node_params.save_node_logs) {
+		std::string txt;
+		char tmp[96];
+		for (int u = 0; u < n_users; ++u) {
+			sprintf(tmp, "%sN%d on [%d,%d]%s", u ? ", " : "", dso_mu_sta[u], dso_mu_ru_left[u],
+				dso_mu_ru_right[u], dso_mu_on_dso_subband[u] ? " (DSO subband)" : "");
+			txt.append(tmp);
+		}
+		LOGS(node_params.save_node_logs, node_logger.file,
+			"%.15f;N%d;S%d;%s;%s DSO MU: %d users: %s; PPDU on [%d,%d], punctured bitmap 0x%x\n",
+			SimTime(), node_params.node_id, node_state, LOG_F02, LOG_LVL2,
+			n_users, txt.c_str(), span_l, span_r, punct);
+	}
+	return 1;
+}
+
+/**
+ * DsoMuSetUserList (AP): user list of a multi-user DSO frame (RUs; with with_packets, the
+ * A-MPDU of each user, from dso_mu_offset in the buffer).
+ */
+void Node :: DsoMuSetUserList(TxInfo &tx_info, int with_packets) {
+	tx_info.dso_mu_num_users = dso_mu_num_users;
+	for (int u = 0; u < dso_mu_num_users; ++u) {
+		tx_info.dso_mu_sta[u] = dso_mu_sta[u];
+		tx_info.dso_mu_ru_left[u] = dso_mu_ru_left[u];
+		tx_info.dso_mu_ru_right[u] = dso_mu_ru_right[u];
+		tx_info.dso_mu_num_packets[u] = dso_mu_num_packets[u];
+		tx_info.dso_mu_first_packet_id[u] = (with_packets && dso_mu_offset[u] < buffer.QueueSize())
+			? buffer.GetPacketAt(dso_mu_offset[u]).packet_id : NO_PACKET_ID;
+	}
+}
+
+/**
+ * DsoMuPrepareIcf (AP): DSO ICF of a multi-user exchange (over the PPDU span, with the DSO
+ * padding). Plans the A-MPDU of every user on its RU (its
+ * MCS; the longest one, within the PPDU cap, sets the DL MU PPDU duration; the others are
+ * padded), generates the packets (full buffer) or shares the queued ones (in user order),
+ * and sets the NAV: ICF + SIFS + ICR + SIFS + DATA + SIFS + BA.
+ */
+void Node :: DsoMuPrepareIcf() {
+	node_state = STATE_TX_DSO_ICF;
+	current_tx_duration = (double)(DSO_ICF_DURATION_US + DSO_SWITCH_TIME_US) * MICRO_VALUE;
+	int full_buffer = (node_params.traffic_model == TRAFFIC_FULL_BUFFER_NO_DIFFERENTIATION);
+	double pre = (double)(DSO_ICF_DURATION_US + DSO_SWITCH_TIME_US + DSO_ICR_DURATION_US) * MICRO_VALUE + 2.0 * SIFS;
+	double r, c, d, a;
+	double ack_max = 0, data_max = 0;
+	int total = 0;
+	// Largest A-MPDU of every user on its RU within the PPDU cap
+	for (int u = 0; u < dso_mu_num_users; ++u) {
+		int nch = dso_mu_ru_right[u] - dso_mu_ru_left[u] + 1;
+		int mcs = dso_mu_mcs[u];
+		double bpsy = GetNumberSubcarriers(nch) * Mcs_array::modulation_bits[mcs - 1]
+			* Mcs_array::coding_rates[mcs - 1] * IEEE_AX_SU_SPATIAL_STREAMS;
+		int n = FindMaximumPacketsAggregated(node_params.max_num_packets_aggregated, node_params.frame_length, bpsy);
+		if (n < 1) n = 1;
+		ComputeFramesDuration(&r, &c, &d, &a, nch, mcs, n, node_params.frame_length, bpsy);
+		double cap = IEEE_AX_MAX_PPDU_DURATION - pre - SIFS - a;
+		while (n > 1 && d > cap) {
+			--n;
+			ComputeFramesDuration(&r, &c, &d, &a, nch, mcs, n, node_params.frame_length, bpsy);
+		}
+		dso_mu_num_packets[u] = n;
+	}
+	// Without full buffer, share the queued packets: one per user first (DsoMuSchedule takes
+	// at most one user per queued packet), then in user order
+	if (!full_buffer) {
+		int left = buffer.QueueSize() - dso_mu_num_users;
+		for (int u = 0; u < dso_mu_num_users; ++u) {
+			int extra = dso_mu_num_packets[u] - 1;
+			if (extra > left) extra = left;
+			if (extra < 0) extra = 0;
+			dso_mu_num_packets[u] = 1 + extra;
+			left -= extra;
+		}
+	}
+	for (int u = 0; u < dso_mu_num_users; ++u) {
+		int nch = dso_mu_ru_right[u] - dso_mu_ru_left[u] + 1;
+		int mcs = dso_mu_mcs[u];
+		double bpsy = GetNumberSubcarriers(nch) * Mcs_array::modulation_bits[mcs - 1]
+			* Mcs_array::coding_rates[mcs - 1] * IEEE_AX_SU_SPATIAL_STREAMS;
+		ComputeFramesDuration(&r, &c, &d, &a, nch, mcs, dso_mu_num_packets[u], node_params.frame_length, bpsy);
+		dso_mu_data_duration[u] = d;
+		if (d > data_max) data_max = d;
+		if (a > ack_max) ack_max = a;
+		total += dso_mu_num_packets[u];
+	}
+	if (full_buffer) {
+		// Packets for every user (those generated for the span plan are generated again, same IDs)
+		last_packet_generated_id -= buffer.QueueSize();
+		while (buffer.QueueSize() > 0) buffer.DelFirstPacket();
+		limited_num_packets_aggregated = total;
+		InitiateBurstPackets();
+	} else {
+		limited_num_packets_aggregated = total;
+	}
+	data_duration = data_max;
+	ack_duration = ack_max;
+	current_nav_time = current_tx_duration + SIFS + (double)DSO_ICR_DURATION_US * MICRO_VALUE
+		+ SIFS + data_duration + SIFS + ack_duration;
+	current_nav_time = FixTimeOffset(current_nav_time, 13, 12);
+	time_rand_value = 0;
+	int rand_icf (2 + rand() % (MAX_NUM_RAND_TIME-2));
+	time_rand_value = (double)rand_icf * MAX_DIFFERENCE_SAME_TIME/MAX_NUM_RAND_TIME;
+	time_rand_value = FixTimeOffset(time_rand_value, 13, 12);
+	current_nav_time = current_nav_time - time_rand_value;
+	icf_notification = GenerateNotification(PACKET_TYPE_DSO_ICF, NODE_ID_DSO_MU,
+		(buffer.QueueSize() > 0) ? buffer.GetFirstPacket().packet_id : last_packet_generated_id,
+		limited_num_packets_aggregated, SimTime(), current_tx_duration);
+	icf_notification.tx_info.pp_punctured_bitmap = pp_punctured_bitmap;
+	icf_notification.tx_info.dso_tx = 1;
+	icf_notification.tx_info.dso_subband_left  = dso_channels_for_tx[0];
+	icf_notification.tx_info.dso_subband_right = dso_channels_for_tx[1];
+	DsoMuSetUserList(icf_notification.tx_info, 0);
+	LOGS(node_params.save_node_logs, node_logger.file,
+		"%.15f;N%d;S%d;%s;%s DSO MU: ICF on [%d,%d] for %d users (%d packets planned, DATA %.0f us)\n",
+		SimTime(), node_params.node_id, node_state, LOG_F04, LOG_LVL3, current_left_channel, current_right_channel,
+		dso_mu_num_users, total, data_duration * 1e6);
+	sr_state.flag_change_in_tx_power = FALSE;
+	ScheduleTransmission(PACKET_TYPE_DSO_ICF);
+}
+
+/**
+ * DsoMuPrepareData (AP): DL MU PPDU of a multi-user DSO exchange, SIFS after the ICRs, to the
+ * users whose ICR was received (DsoMuResolveIcrs). It spans the PPDU span of the ICF; every user
+ * gets its A-MPDU on its RU, in user order from the head of the buffer. The packets planned for
+ * users without ICR stay queued.
+ */
+void Node :: DsoMuPrepareData() {
+	int off = 0;
+	double data_max = 0, ack_max = 0;
+	double r, c, d, a;
+	for (int u = 0; u < dso_mu_num_users; ++u) {
+		dso_mu_offset[u] = off;
+		off += dso_mu_num_packets[u];
+		int nch = dso_mu_ru_right[u] - dso_mu_ru_left[u] + 1;
+		int mcs = dso_mu_mcs[u];
+		double bpsy = GetNumberSubcarriers(nch) * Mcs_array::modulation_bits[mcs - 1]
+			* Mcs_array::coding_rates[mcs - 1] * IEEE_AX_SU_SPATIAL_STREAMS;
+		ComputeFramesDuration(&r, &c, &d, &a, nch, mcs, dso_mu_num_packets[u], node_params.frame_length, bpsy);
+		if (d > data_max) data_max = d;
+		if (a > ack_max) ack_max = a;
+		LOGS(node_params.save_node_logs, node_logger.file,
+			"%.15f;N%d;S%d;%s;%s DSO MU DATA: N%d: N_agg = %d on [%d,%d] with modulation %d (%.0f us)\n",
+			SimTime(), node_params.node_id, node_state, LOG_F04, LOG_LVL3, dso_mu_sta[u],
+			dso_mu_num_packets[u], dso_mu_ru_left[u], dso_mu_ru_right[u], mcs, d * 1e6);
+	}
+	limited_num_packets_aggregated = off;
+	current_destination_id = dso_mu_sta[0];
+	current_modulation = dso_mu_mcs[0];
+	data_duration = data_max;
+	ack_duration = ack_max;
+	current_tx_duration = data_duration;
+	current_nav_time = ComputeNavTime(STATE_TX_DATA, rts_duration, cts_duration, data_duration, ack_duration, SIFS);
+	current_nav_time = FixTimeOffset(current_nav_time, 13, 12);
+	time_rand_value = 0;
+	int rand_data (2 + rand() % (MAX_NUM_RAND_TIME-2));
+	time_rand_value = (double)rand_data * MAX_DIFFERENCE_SAME_TIME/MAX_NUM_RAND_TIME;
+	time_rand_value = FixTimeOffset(time_rand_value, 13, 12);
+	current_nav_time = current_nav_time - time_rand_value;
+	Notification first = buffer.GetFirstPacket();
+	data_notification = GenerateNotification(PACKET_TYPE_DATA, NODE_ID_DSO_MU, first.packet_id,
+		limited_num_packets_aggregated, first.timestamp_generated, current_tx_duration);
+	data_notification.tx_info.dso_tx = 1;
+	DsoMuSetUserList(data_notification.tx_info, 1);
+	sr_state.flag_change_in_tx_power = FALSE;
+	ScheduleTransmission(PACKET_TYPE_DATA);
+	// ScheduleTransmission counted the DATA of the first user only
+	for (int u = 1; u < dso_mu_num_users; ++u) {
+		++node_stats.data_packets_sent;
+		++node_stats.data_packets_sent_per_sta[dso_mu_sta[u] - node_params.node_id - 1];
+		++performance_report.data_packets_sent;
+	}
+}
+
+/**
+ * LocalizeDsoMu (any node): a multi-user DSO frame (destination NODE_ID_DSO_MU) heard by one
+ * of its users becomes that user's own frame: destination, RU (dso_subband_*) and, for the DL
+ * MU PPDU, its channels (the RU, not punctured), A-MPDU and first packet ID. Other nodes keep
+ * it as it is (not the destination). Returns 1 if this node is a user.
+ */
+int Node :: LocalizeDsoMu(Notification &notification) {
+	if (notification.destination_id != NODE_ID_DSO_MU) return 0;
+	for (int u = 0; u < notification.tx_info.dso_mu_num_users; ++u) {
+		if (notification.tx_info.dso_mu_sta[u] != node_params.node_id) continue;
+		notification.destination_id = node_params.node_id;
+		notification.tx_info.dso_subband_left  = notification.tx_info.dso_mu_ru_left[u];
+		notification.tx_info.dso_subband_right = notification.tx_info.dso_mu_ru_right[u];
+		if (notification.packet_type == PACKET_TYPE_DATA) {
+			notification.left_channel  = notification.tx_info.dso_mu_ru_left[u];
+			notification.right_channel = notification.tx_info.dso_mu_ru_right[u];
+			notification.tx_info.pp_punctured_bitmap = 0;
+			notification.tx_info.num_packets_aggregated = notification.tx_info.dso_mu_num_packets[u];
+			notification.packet_id = notification.tx_info.dso_mu_first_packet_id[u];
+		}
+		return 1;
+	}
+	return 0;
+}
+
+/**
+ * DsoMuSinr (AP): SINR of an ICR/BA of a user, received on the first 20 MHz channel of its RU.
+ * Same model as for any reception (power_received_per_node: transmissions covering the channel
+ * the node receives on), for that channel instead of the AP's primary.
+ */
+double Node :: DsoMuSinr(const Notification &notification, double *power_interest) {
+	std::map<int,double> power_on_channel;
+	std::map<int,Notification>::iterator it;
+	for (it = ongoing_tx_notification.begin(); it != ongoing_tx_notification.end(); ++it) {
+		UpdatePowerSensedPerNode(notification.left_channel, power_on_channel, it->second,
+			node_params.central_frequency, node_params.path_loss_model,
+			received_power_array[it->first], TX_INITIATED,
+			node_params.x, node_params.y, node_params.z);
+	}
+	*power_interest = 0;
+	double interference = 0;
+	std::map<int,double>::iterator p;
+	for (p = power_on_channel.begin(); p != power_on_channel.end(); ++p) {
+		if (p->first == notification.source_id) *power_interest = p->second;
+		else interference += p->second;
+	}
+	return UpdateSINR(*power_interest, interference);
+}
+
+/**
+ * DsoMuRxStart (AP, multi-user DSO, waiting for the ICRs or the BAs): start of a frame. An
+ * ICR/BA of a user is checked on its RU (DsoMuSinr); any start is new interference for the
+ * ICRs/BAs being received. The ICR/ACK timeout is cancelled by the first decodable one.
+ */
+void Node :: DsoMuRxStart(const Notification &notification) {
+	int expected = (node_state == STATE_RX_DSO_ICR) ? PACKET_TYPE_DSO_ICR : PACKET_TYPE_ACK;
+	int k = -1;
+	if (notification.destination_id == node_params.node_id && notification.packet_type == expected) {
+		for (int u = 0; u < dso_mu_num_users; ++u) if (dso_mu_sta[u] == notification.source_id) k = u;
+	}
+	double p, sinr;
+	for (int u = 0; u < dso_mu_num_users; ++u) {
+		if (u == k || dso_mu_rx_state[u] != DSO_MU_RX_OK) continue;
+		sinr = DsoMuSinr(dso_mu_rx_notification[u], &p);
+		if (sinr < node_params.capture_effect) {
+			dso_mu_rx_state[u] = DSO_MU_RX_BAD;
+			LOGS(node_params.save_node_logs, node_logger.file,
+				"%.15f;N%d;S%d;%s;%s DSO MU: %s of N%d lost by the interference of N%d (SINR = %.2f dB)\n",
+				SimTime(), node_params.node_id, node_state, LOG_D15, LOG_LVL3,
+				(expected == PACKET_TYPE_ACK) ? "BA" : "ICR", dso_mu_sta[u], notification.source_id,
+				ConvertPower(LINEAR_TO_DB, sinr));
+		}
+	}
+	if (k < 0 || dso_mu_rx_state[k] != DSO_MU_RX_NONE) return;
+	dso_mu_rx_notification[k] = notification;
+	sinr = DsoMuSinr(notification, &p);
+	int loss = IsPacketLost(notification.left_channel, notification, notification, sinr,
+		node_params.capture_effect, current_pd, p, node_params.constant_per,
+		node_params.node_id, node_params.capture_effect_model);
+	dso_mu_rx_state[k] = (loss == PACKET_NOT_LOST) ? DSO_MU_RX_OK : DSO_MU_RX_BAD;
+	LOGS(node_params.save_node_logs, node_logger.file,
+		"%.15f;N%d;S%d;%s;%s DSO MU: %s from N%d on [%d,%d] %s (SINR = %.2f dB, reason %d)\n",
+		SimTime(), node_params.node_id, node_state, LOG_D16, LOG_LVL3,
+		(expected == PACKET_TYPE_ACK) ? "BA" : "ICR", notification.source_id,
+		notification.left_channel, notification.right_channel,
+		(loss == PACKET_NOT_LOST) ? "can be decoded" : "CANNOT be decoded",
+		ConvertPower(LINEAR_TO_DB, sinr), loss);
+	if (loss == PACKET_NOT_LOST) {
+		if (expected == PACKET_TYPE_ACK) trigger_ACK_timeout.Cancel();
+		else trigger_CTS_timeout.Cancel();
+	}
+}
+
+/**
+ * DsoMuRxFinish (AP, multi-user DSO): end of a frame. Once every ICR/BA that started is over,
+ * the exchange goes on (DsoMuResolveIcrs / DsoMuResolveAcks).
+ */
+void Node :: DsoMuRxFinish(const Notification &notification) {
+	int expected = (node_state == STATE_RX_DSO_ICR) ? PACKET_TYPE_DSO_ICR : PACKET_TYPE_ACK;
+	if (notification.destination_id == node_params.node_id && notification.packet_type == expected) {
+		for (int u = 0; u < dso_mu_num_users; ++u) {
+			if (dso_mu_sta[u] != notification.source_id) continue;
+			if (dso_mu_rx_state[u] == DSO_MU_RX_OK) dso_mu_rx_state[u] = DSO_MU_RX_DONE_OK;
+			else if (dso_mu_rx_state[u] == DSO_MU_RX_BAD) dso_mu_rx_state[u] = DSO_MU_RX_DONE_BAD;
+		}
+	}
+	int in_progress = 0, done = 0;
+	for (int u = 0; u < dso_mu_num_users; ++u) {
+		if (dso_mu_rx_state[u] == DSO_MU_RX_OK || dso_mu_rx_state[u] == DSO_MU_RX_BAD) in_progress = 1;
+		if (dso_mu_rx_state[u] == DSO_MU_RX_DONE_OK || dso_mu_rx_state[u] == DSO_MU_RX_DONE_BAD) done = 1;
+	}
+	if (in_progress || !done) return;
+	if (expected == PACKET_TYPE_DSO_ICR) DsoMuResolveIcrs();
+	else DsoMuResolveAcks();
+}
+
+/**
+ * DsoMuResolveIcrs (AP): ICRs over. The users whose ICR was received get the DL MU PPDU, SIFS
+ * after the ICRs (no ICR on P20 is fine, the PPDU still occupies P20). The
+ * others are dropped from the exchange (a user on its DSO subband switches back). If no
+ * ICR was received, the attempt fails as with an ICR timeout.
+ */
+void Node :: DsoMuResolveIcrs() {
+	int n = 0;
+	for (int u = 0; u < dso_mu_num_users; ++u) {
+		if (dso_mu_rx_state[u] != DSO_MU_RX_DONE_OK) {
+			LOGS(node_params.save_node_logs, node_logger.file,
+				"%.15f;N%d;S%d;%s;%s DSO MU: no ICR from N%d: not served\n",
+				SimTime(), node_params.node_id, node_state, LOG_F02, LOG_LVL2, dso_mu_sta[u]);
+			if (dso_mu_on_dso_subband[u]) dso_sta_available_at[dso_mu_sta[u]] = SimTime() + SIFS + SLOT_TIME
+				+ (double)(DSO_RX_PHY_START_DELAY_US + DSO_SWITCH_BACK_DELAY_US) * MICRO_VALUE;
+			continue;
+		}
+		dso_mu_sta[n] = dso_mu_sta[u];
+		dso_mu_ru_left[n] = dso_mu_ru_left[u];
+		dso_mu_ru_right[n] = dso_mu_ru_right[u];
+		dso_mu_on_dso_subband[n] = dso_mu_on_dso_subband[u];
+		dso_mu_mcs[n] = dso_mu_mcs[u];
+		dso_mu_num_packets[n] = dso_mu_num_packets[u];
+		dso_mu_data_duration[n] = dso_mu_data_duration[u];
+		++n;
+	}
+	dso_mu_num_users = n;
+	for (int u = 0; u < MAX_DSO_MU_USERS; ++u) dso_mu_rx_state[u] = DSO_MU_RX_NONE;
+	if (n == 0) {
+		LOGS(node_params.save_node_logs, node_logger.file,
+			"%.15f;N%d;S%d;%s;%s DSO MU: no ICR received\n",
+			SimTime(), node_params.node_id, node_state, LOG_F02, LOG_LVL2);
+		trigger_CTS_timeout.Set(FixTimeOffset(SimTime(), 13, 12));	// failed attempt (CtsTimeout)
+		return;
+	}
+	LOGS(node_params.save_node_logs, node_logger.file,
+		"%.15f;N%d;S%d;%s;%s DSO MU: ICRs received from %d user(s); proceeding to DATA\n",
+		SimTime(), node_params.node_id, node_state, LOG_F02, LOG_LVL2, n);
+	for (int c = 0; c < NUM_CHANNELS_KOMONDOR; ++c) channels_for_tx[c] = dso_span_channels[c];
+	pp_punctured_bitmap = dso_span_pp_bitmap;
 	node_state = STATE_TX_DATA_DSO;
+	mapc_sifs_start = TRUE;	// DATA starts SIFS after the ICRs
 	PrepareNewTransmission();
+}
+
+/**
+ * DsoMuResolveAcks (AP): BAs over. The A-MPDU of every user with a BA is acknowledged (statistics,
+ * removed from the buffer); the packets of the other users count one more failed attempt
+ * (dropped at the retry limit; with the full-buffer model, lost), as in FailPacketsInFlight.
+ * Success (CW reset) if at least one BA was received; with none, the ACK timeout handles it.
+ */
+void Node :: DsoMuResolveAcks() {
+	int any_ok = 0;
+	for (int u = 0; u < dso_mu_num_users; ++u) if (dso_mu_rx_state[u] == DSO_MU_RX_DONE_OK) any_ok = 1;
+	if (!any_ok) {
+		LOGS(node_params.save_node_logs, node_logger.file,
+			"%.15f;N%d;S%d;%s;%s DSO MU: no BA received\n",
+			SimTime(), node_params.node_id, node_state, LOG_F02, LOG_LVL2);
+		trigger_ACK_timeout.Set(FixTimeOffset(SimTime(), 13, 12));	// failed attempt (AckTimeout)
+		return;
+	}
+	LOGS(node_params.save_node_logs, node_logger.file,
+		"%.15f;N%d;S%d;%s;%s -------------------------------------\n",
+		SimTime(), node_params.node_id, node_state, LOG_D08, LOG_LVL2);
+	LOGS(node_params.save_node_logs, node_logger.file,
+		"%.15f;N%d;S%d;%s;%s TRANSMISSION #%d SUCCESSFULLY FINISHED! (DSO MU)\n",
+		SimTime(), node_params.node_id, node_state, LOG_D08, LOG_LVL2, current_tx_attempt);
+	last_transmission_successful = 1;
+	current_tx_duration = current_tx_duration + (ack_duration + SIFS);
+	int full_buffer = (node_params.traffic_model == TRAFFIC_FULL_BUFFER_NO_DIFFERENTIATION);
+	int saved_destination = current_destination_id;
+	std::vector<int> del;	// buffer indices to remove
+	char suffix[96];
+	for (int u = 0; u < dso_mu_num_users; ++u) {
+		int sta = dso_mu_sta[u];
+		int ix_sta = sta - node_params.node_id - 1;
+		int first = dso_mu_offset[u];
+		int last = first + dso_mu_num_packets[u];
+		if (last > buffer.QueueSize()) last = buffer.QueueSize();
+		current_destination_id = sta;	// for the per-packet trace
+		std::vector<int> ids;
+		for (int i = first; i < last; ++i) ids.push_back(buffer.m_queue[i].packet_id);
+		if (dso_mu_rx_state[u] == DSO_MU_RX_DONE_OK) {
+			++node_stats.data_packets_acked;
+			++node_stats.data_packets_acked_per_sta[ix_sta];
+			++performance_report.data_packets_acked;
+			for (int i = first; i < last; ++i) {
+				++node_stats.data_frames_acked;
+				++node_stats.data_frames_acked_per_sta[ix_sta];
+				++performance_report.data_frames_acked;
+				++node_stats.num_delay_measurements;
+				double pkt_ts = buffer.GetPacketAt(i).timestamp_generated;
+				node_stats.sum_delays = node_stats.sum_delays + (SimTime() - pkt_ts);
+				delay_rec.Add(pkt_ts, SimTime() - pkt_ts, node_params.simulation_code, node_params.node_code);
+				if (pkt_ts > (node_params.simulation_time_komondor - node_stats.last_measurements_window)) {
+					++node_stats.last_data_frames_acked;
+					++node_stats.last_num_delay_measurements;
+					node_stats.last_sum_delays = node_stats.last_sum_delays + (SimTime() - pkt_ts);
+				}
+				performance_report.sum_delays = performance_report.sum_delays + (SimTime() - pkt_ts);
+				++performance_report.num_delay_measurements;
+				if ((SimTime() - pkt_ts) > performance_report.max_delay) performance_report.max_delay = SimTime() - pkt_ts;
+				if ((SimTime() - pkt_ts) < performance_report.min_delay) performance_report.min_delay = SimTime() - pkt_ts;
+				del.push_back(i);
+			}
+			LogPacketIdList("ACKED", ids, "");
+		} else {
+			// No BA from this user: a failed attempt for its packets
+			++node_stats.data_packets_lost;
+			++node_stats.data_packets_lost_per_sta[ix_sta];
+			++performance_report.data_packets_lost;
+			LOGS(node_params.save_node_logs, node_logger.file,
+				"%.15f;N%d;S%d;%s;%s DSO MU: no BA from N%d\n",
+				SimTime(), node_params.node_id, node_state, LOG_D17, LOG_LVL2, sta);
+			if (full_buffer) {
+				LogPacketIdList("LOST", ids, "(full-buffer model: no retransmissions)");
+				node_stats.data_frames_lost_retry += (int) ids.size();
+				continue;
+			}
+			std::vector<int> lost_ids, retry_ids;
+			for (int i = first; i < last; ++i) {
+				Notification &packet = buffer.m_queue[i];
+				++packet.num_retries;
+				if (packet.num_retries > node_params.max_retries) {
+					lost_ids.push_back(packet.packet_id);
+					del.push_back(i);
+				} else {
+					retry_ids.push_back(packet.packet_id);
+				}
+			}
+			sprintf(suffix, "(retry follows, max_retries = %d)", node_params.max_retries);
+			LogPacketIdList("RETRY", retry_ids, suffix);
+			sprintf(suffix, "(dropped after %d attempt(s))", node_params.max_retries + 1);
+			LogPacketIdList("LOST", lost_ids, suffix);
+			node_stats.data_frames_lost_retry += (int) lost_ids.size();
+			if (!retry_ids.empty()) ++node_stats.data_packets_retried;
+		}
+	}
+	current_destination_id = saved_destination;
+	if (!full_buffer) {
+		std::sort(del.begin(), del.end());
+		for (int i = (int) del.size() - 1; i >= 0; --i) buffer.DeletePacketIn(del[i]);
+		LOGS(node_params.save_node_logs, node_logger.file,
+			"%.15f;N%d;S%d;%s;%s Data packet/s removed from buffer (queue: %d/%d).\n",
+			SimTime(), node_params.node_id, node_state, LOG_E14, LOG_LVL3,
+			buffer.QueueSize(), PACKET_BUFFER_SIZE);
+	}
+	num_packets_in_flight = 0;
+	HandleContentionWindow(
+		node_params.cw_adaptation, RESET_CW, &ca_state.deterministic_bo_active, &ca_state.current_cw_min, &ca_state.current_cw_max,
+		&ca_state.cw_stage_current, node_params.cw_min_default, node_params.cw_max_default, node_params.cw_stage_max,
+		distance_to_token, node_params.backoff_type, current_traffic_type, node_params.edca_param_set);
+	RestartNode(FALSE);
+}
+
+/**
+ * IsInterBssFrame: BSS color if both are known (> 0; 0 means no color); otherwise, WLAN
+ * membership of the sender.
+ */
+int Node :: IsInterBssFrame(const Notification &notification) {
+	if (node_params.bss_color > 0 && notification.tx_info.bss_color > 0)
+		return notification.tx_info.bss_color != node_params.bss_color;
+	if (notification.source_id == wlan.ap_id) return 0;
+	for (int _si = 0; _si < wlan.num_stas; ++_si)
+		if (wlan.list_sta_id[_si] == notification.source_id) return 0;
+	return 1;
+}
+
+/**
+ * CheckNpcaTrigger: start of a decodable frame on the BSS primary channel, heard in SENSING
+ * or in NAV. Arms the switch to the NPCA primary if:
+ *  - the frame is an inter-BSS DATA (RTS/CTS/ICF/ICR/ACK never trigger the switch);
+ *  - it covers the BSS primary and not the NPCA primary (punctured channels excluded);
+ *  - in NAV, the NAV is not intra-BSS (a NAV set by the RTS/ICF or CTS/ICR of that same
+ *    TXOP does not block the switch);
+ *  - the remaining duration, minus the switching and switch back delays, exceeds
+ *    npca_min_dur_threshold_us.
+ * Remaining duration: max of the DATA, its NAV and, if the RTS/ICF or CTS/ICR of the same TXOP
+ * set the NAV, that NAV.
+ */
+void Node :: CheckNpcaTrigger(const Notification &notification) {
+	if (!npca_enabled || npca_primary_channel < 0 || npca_on_npca_channel
+			|| trigger_npca_switch.Active()) return;
+	if (notification.packet_type != PACKET_TYPE_DATA) return;
+	int _prim = node_params.current_primary_channel;
+	if (notification.left_channel > _prim || _prim > notification.right_channel
+			|| (notification.tx_info.pp_punctured_bitmap & (1 << _prim))) return;
+	if (!IsInterBssFrame(notification)) return;
+	if (notification.left_channel <= npca_primary_channel && npca_primary_channel <= notification.right_channel
+			&& !(notification.tx_info.pp_punctured_bitmap & (1 << npca_primary_channel))) return;
+	double _rem_us = notification.tx_duration / MICRO_VALUE;
+	double _nav_us = notification.tx_info.nav_time / MICRO_VALUE;
+	if (_nav_us > _rem_us) _rem_us = _nav_us;
+	if (node_state == STATE_NAV) {
+		int _intra_nav = sr_state.spatial_reuse_enabled ? trigger_NAV_timeout.Active()
+			: !IsInterBssFrame(nav_notification);
+		if (_intra_nav) {
+			LOGS(node_params.save_node_logs, node_logger.file,
+				"%.15f;N%d;S%d;%s;%s NPCA: inter-BSS DATA from N%d, but the intra-BSS NAV is set: no switch\n",
+				SimTime(), node_params.node_id, node_state, LOG_F00, LOG_LVL2, notification.source_id);
+			return;
+		}
+		// NAV set by the ICF (RTS) or ICR (CTS) of this same TXOP
+		if (nav_notification.source_id == notification.source_id
+				|| nav_notification.destination_id == notification.source_id) {
+			double _nav_end = sr_state.spatial_reuse_enabled ? trigger_inter_bss_NAV_timeout.GetTime()
+				: trigger_NAV_timeout.GetTime();
+			double _cframe_us = (_nav_end - SimTime()) / MICRO_VALUE;
+			if (_cframe_us > _rem_us) _rem_us = _cframe_us;
+		}
+	} else if (node_state != STATE_SENSING) {
+		return;
+	}
+	if (_rem_us - npca_switching_delay_us - npca_switch_back_delay_us
+			<= (double)npca_min_dur_threshold_us) return;
+	LOGS(node_params.save_node_logs, node_logger.file,
+		"%.15f;N%d;S%d;%s;%s NPCA: inter-BSS DATA from N%d on the BSS primary (remaining %.1f us)\n",
+		SimTime(), node_params.node_id, node_state, LOG_F00, LOG_LVL1, notification.source_id, _rem_us);
+	CheckAndArmNpcaSwitch(SimTime() + _rem_us * MICRO_VALUE);
 }
 
 /**
  * CheckAndArmNpcaSwitch: freeze primary backoff and arm switch to NPCA channel.
  */
-void Node :: CheckAndArmNpcaSwitch() {
+void Node :: CheckAndArmNpcaSwitch(double obss_txop_end) {
 	if (trigger_npca_switch.Active()) return;
+	npca_obss_txop_end = obss_txop_end;
 	if (trigger_end_backoff.Active())
 		npca_stored_backoff_counter = (int)(ComputeRemainingBackoff(
 			node_params.backoff_type, trigger_end_backoff.GetTime() - SimTime()) / SLOT_TIME + 0.5);
@@ -1898,10 +2883,32 @@ void Node :: CheckAndArmNpcaSwitch() {
  * NpcaSwitchComplete: radio tuned to NPCA channel. Start NPCA_TIMER and draw backoff.
  */
 void Node :: NpcaSwitchComplete(trigger_t &) {
+	if (node_state != STATE_NAV && node_state != STATE_SENSING) {
+		// Busy with its own BSS since the switch was armed (e.g., it started receiving a frame
+		// of its AP/STA at the same time as the OBSS PPDU): stay on the BSS primary
+		LOGS(node_params.save_node_logs, node_logger.file,
+			"%.15f;N%d;S%d;%s;%s NPCA: switch cancelled (busy in state %d)\n",
+			SimTime(), node_params.node_id, node_state, LOG_F00, LOG_LVL1, node_state);
+		if (node_params.node_type == NODE_TYPE_AP) {
+			ca_state.remaining_backoff = (double)npca_stored_backoff_counter * SLOT_TIME;
+			ca_state.current_cw_max    = npca_stored_cw;
+		}
+		return;
+	}
 	LOGS(node_params.save_node_logs, node_logger.file,
 		"%.15f;N%d;S%d;%s;%s NPCA: on ch%d; starting NPCA_TIMER\n",
 		SimTime(), node_params.node_id, node_state, LOG_F00, LOG_LVL1, npca_primary_channel);
 	npca_on_npca_channel = 1;
+	// STA: it only listens on the NPCA primary (for its AP's ICF); whether the NPCA channels
+	// are idle for a transmission is the AP's check (below and in EndNpcaBackoff).
+	if (node_params.node_type != NODE_TYPE_AP) {
+		SetPrimaryChannel(npca_primary_channel);
+		// NPCA_TIMER = remaining duration - switching delay - switch back delay,
+		// counted from now (the switch completion): it expires a switch back delay before the
+		// end of the OBSS PPDU/TXOP
+		trigger_npca_timer.Set(FixTimeOffset(NpcaTimerEnd(), 13, 12));
+		return;
+	}
 	int _nl = -1, _nr = -1;
 	if (!GetTxChannelsNPCA(&_nl, &_nr, npca_primary_channel,
 			node_params.current_primary_channel,
@@ -1910,6 +2917,10 @@ void Node :: NpcaSwitchComplete(trigger_t &) {
 		npca_on_npca_channel = 0;
 		ca_state.remaining_backoff = (double)npca_stored_backoff_counter * SLOT_TIME;
 		ca_state.current_cw_max    = npca_stored_cw;
+		// The OBSS PPDU is still on the BSS primary: if its NAV is set, wait in NAV
+		// (NavTimeout resumes the backoff) instead of counting down over it
+		// (with spatial reuse, an inter-BSS NAV runs on trigger_inter_bss_NAV_timeout)
+		if (trigger_NAV_timeout.Active() || trigger_inter_bss_NAV_timeout.Active()) return;
 		time_to_trigger = SimTime() + DIFS;
 		trigger_start_backoff.Set(FixTimeOffset(time_to_trigger, 13, 12));
 		return;
@@ -1917,9 +2928,8 @@ void Node :: NpcaSwitchComplete(trigger_t &) {
 	for (int _c = 0; _c < NUM_CHANNELS_KOMONDOR; ++_c)
 		npca_channels_for_tx[_c] = (_c >= _nl && _c <= _nr) ? TRUE : FALSE;
 	// Update effective primary channel so IsPacketLost passes for NPCA frames
-	node_params.current_primary_channel = npca_primary_channel;
-	time_to_trigger = SimTime() + npca_timer_duration;
-	trigger_npca_timer.Set(FixTimeOffset(time_to_trigger, 13, 12));
+	SetPrimaryChannel(npca_primary_channel);
+	trigger_npca_timer.Set(FixTimeOffset(NpcaTimerEnd(), 13, 12));	// (as for the STA)
 	{
 		int _cw_base = (1 << npca_init_qsrc) * (GetAcCwMin(current_traffic_type, node_params.edca_param_set) + 1) - 1;
 		npca_cw = _cw_base;
@@ -1949,48 +2959,192 @@ void Node :: EndNpcaBackoff(trigger_t &) {
 	}
 	for (int _c = 0; _c < NUM_CHANNELS_KOMONDOR; ++_c)
 		npca_channels_for_tx[_c] = (_c >= _nl && _c <= _nr) ? TRUE : FALSE;
+	// MCS not known yet for a STA (e.g., the first transmission of the AP is this NPCA one):
+	// request it, as EndBackoff does (RequestMCS sets the channel range to the primary)
+	for (int n = 0; n < wlan.num_stas; ++n) {
+		if (change_modulation_flag[n]) {
+			current_destination_id = wlan.list_sta_id[n];
+			LOGS(node_params.save_node_logs, node_logger.file,
+				"%.15f;N%d;S%d;%s;%s NPCA: requesting MCS to N%d\n",
+				SimTime(), node_params.node_id, node_state, LOG_F02, LOG_LVL2, current_destination_id);
+			RequestMCS();
+		}
+	}
 	current_left_channel  = _nl;
 	current_right_channel = _nr;
 	for (int _c = 0; _c < NUM_CHANNELS_KOMONDOR; ++_c)
 		channels_for_tx[_c] = npca_channels_for_tx[_c];
-	LOGS(node_params.save_node_logs, node_logger.file,
-		"%.15f;N%d;S%d;%s;%s NPCA: backoff done; ICF on [%d,%d]\n",
-		SimTime(), node_params.node_id, node_state, LOG_F00, LOG_LVL1, _nl, _nr);
-	node_state = STATE_TX_NPCA_ICF;
-	exchange_sequence = IEEE_802_11_NPCA;
 	if (wlan.num_stas > 0)
 		current_destination_id = wlan.list_sta_id[dso_rr_idx % wlan.num_stas];
 	ComputeFramesDuration(&rts_duration, &cts_duration, &data_duration, &ack_duration,
 		current_right_channel - current_left_channel + 1, current_modulation,
 		limited_num_packets_aggregated, node_params.frame_length, bits_ofdm_sym);
+	{
+		// The NPCA TXOP must end by the end of the OBSS TXOP: if not even ICF + ICR + a
+		// one-MPDU DATA + ACK fits, give up and return to the BSS primary
+		int _nch = _nr - _nl + 1;
+		int _ix = current_destination_id - wlan.list_sta_id[0];
+		int _mcs = mcs_per_node[_ix][(int)log2((double)_nch)];
+		if (_mcs <= 0) _mcs = MODULATION_BPSK_1_2;
+		double _bpsy = GetNumberSubcarriers(_nch) * Mcs_array::modulation_bits[_mcs - 1]
+			* Mcs_array::coding_rates[_mcs - 1] * IEEE_AX_SU_SPATIAL_STREAMS;
+		double _r, _c, _d1, _a;
+		ComputeFramesDuration(&_r, &_c, &_d1, &_a, _nch, _mcs, 1, node_params.frame_length, _bpsy);
+		double _cap = NpcaDataDurationCap(SimTime() + (double)NPCA_ICF_DURATION_US * MICRO_VALUE + SIFS
+			+ (double)NPCA_ICR_DURATION_US * MICRO_VALUE + SIFS, _a);
+		if (_d1 > _cap) {
+			LOGS(node_params.save_node_logs, node_logger.file,
+				"%.15f;N%d;S%d;%s;%s NPCA: no time left before NPCA_TIMER expires (at %.12f) for an exchange; returning to BSS primary\n",
+				SimTime(), node_params.node_id, node_state, LOG_F00, LOG_LVL1, NpcaTimerEnd());
+			trigger_npca_timer.Set(FixTimeOffset(SimTime(), 13, 12));
+			return;
+		}
+	}
+	LOGS(node_params.save_node_logs, node_logger.file,
+		"%.15f;N%d;S%d;%s;%s NPCA: backoff done; ICF on [%d,%d]\n",
+		SimTime(), node_params.node_id, node_state, LOG_F00, LOG_LVL1, _nl, _nr);
+	node_state = STATE_TX_NPCA_ICF;
+	exchange_sequence = IEEE_802_11_NPCA;
 	PrepareNewTransmission();
+}
+
+/**
+ * NpcaDataDurationCap: longest NPCA DATA that, starting at data_start_time, ends with its
+ * ACK (after SIFS) by the end of the OBSS TXOP that triggered NPCA.
+ */
+double Node :: NpcaDataDurationCap(double data_start_time, double ack_duration) {
+	return NpcaTimerEnd() - data_start_time - SIFS - ack_duration;
+}
+
+/**
+ * NpcaTimerEnd: expiry of NPCA_TIMER at the end of the OBSS PPDU/TXOP minus
+ * the switch back delay. The node switches back then so the NPCA exchange must
+ * end by this time.
+ */
+double Node :: NpcaTimerEnd() {
+	return npca_obss_txop_end - (double)npca_switch_back_delay_us * MICRO_VALUE;
+}
+
+/**
+ * ResizeIcfPlannedPackets: DATA of an NPCA/DSO exchange. With full-buffer traffic, the
+ * packets of the attempt were generated at its ICF, into an empty buffer, for the A-MPDU
+ * planned then; the DATA caps may change it. Generate them again for the final A-MPDU,
+ * with the same IDs, so that no packet is generated and then dropped unsent (IDs skipped).
+ */
+void Node :: ResizeIcfPlannedPackets() {
+	if (node_params.traffic_model != TRAFFIC_FULL_BUFFER_NO_DIFFERENTIATION) return;
+	if (buffer.QueueSize() == limited_num_packets_aggregated) return;
+	last_packet_generated_id -= buffer.QueueSize();
+	while (buffer.QueueSize() > 0) buffer.DelFirstPacket();
+	InitiateBurstPackets();
 }
 
 /**
  * NpcaIcrTimeout: ICR wait done. Send DATA on NPCA channels.
  */
 void Node :: NpcaIcrTimeout(trigger_t &) {
-	if (!npca_on_npca_channel) return;
+	if (!npca_on_npca_channel || node_state != STATE_RX_NPCA_ICR) return;
+	// No ICR: the STA did not get the ICF (or its ICR was lost), so DATA would fail too.
+	// Failed attempt, as a CTS timeout: double the NPCA CW and back off again on the NPCA
+	// channel, in NAV as before the ICF (the primary backoff stays frozen).
+	npca_txop_active = 0;
+	node_state = STATE_NAV;
+	if (!trigger_npca_timer.Active()) {
+		// NPCA_TIMER (or the OBSS NAV, see NavTimeout) expired during the attempt: back to the BSS primary
+		LOGS(node_params.save_node_logs, node_logger.file,
+			"%.15f;N%d;S%d;%s;%s NPCA: ICR timeout; no DATA. NPCA time over: returning to BSS primary\n",
+			SimTime(), node_params.node_id, node_state, LOG_F00, LOG_LVL1);
+		trigger_npca_timer.Set(FixTimeOffset(SimTime(), 13, 12));
+		return;
+	}
+	int _cw_max = GetAcCwMax(current_traffic_type, node_params.edca_param_set);
+	npca_cw = 2 * (npca_cw + 1) - 1;
+	if (npca_cw > _cw_max) npca_cw = _cw_max;
+	int _bo = (int)(((double)rand() / (double)RAND_MAX) * (double)npca_cw);
+	if (_bo < 1) _bo = 1;
+	time_to_trigger = SimTime() + SIFS + (double)_bo * SLOT_TIME;
+	trigger_npca_backoff.Set(FixTimeOffset(time_to_trigger, 13, 12));
 	LOGS(node_params.save_node_logs, node_logger.file,
-		"%.15f;N%d;S%d;%s;%s NPCA: ICR timeout; DATA on [%d,%d]\n",
-		SimTime(), node_params.node_id, node_state, LOG_F00, LOG_LVL1,
-		current_left_channel, current_right_channel);
-	node_state = STATE_TX_DATA_NPCA;
-	PrepareNewTransmission();
+		"%.15f;N%d;S%d;%s;%s NPCA: ICR timeout; no DATA. New NPCA backoff of %d slots (CW = %d)\n",
+		SimTime(), node_params.node_id, node_state, LOG_F00, LOG_LVL1, _bo, npca_cw);
 }
 
 /**
  * NpcaSwitchBack: NPCA_TIMER expired. Restore BSS primary backoff.
  */
 void Node :: NpcaSwitchBack(trigger_t &) {
+	if (npca_txop_active) {
+		// The exchange ends with RestartNode, which restores the BSS primary
+		LOGS(node_params.save_node_logs, node_logger.file,
+			"%.15f;N%d;S%d;%s;%s NPCA: TIMER expired during an NPCA exchange; returning at its end\n",
+			SimTime(), node_params.node_id, node_state, LOG_F00, LOG_LVL1);
+		return;
+	}
 	LOGS(node_params.save_node_logs, node_logger.file,
 		"%.15f;N%d;S%d;%s;%s NPCA: TIMER expired; returning to BSS primary\n",
 		SimTime(), node_params.node_id, node_state, LOG_F00, LOG_LVL1);
+	NpcaReturnToPrimary();
+}
+
+/**
+ * NpcaExchangeEnded: called by RestartNode at the end of an exchange (ICF/ICR/DATA/ACK,
+ * successful or not) on the NPCA channel. Before NPCA_TIMER expires, the node stays on the
+ * NPCA channel, in NAV as before the exchange (the OBSS still holds the BSS primary): the AP
+ * may start another TXOP, a STA waits for another ICF. Once it has expired
+ * (during the exchange), the node switches back now.
+ */
+void Node :: NpcaExchangeEnded() {
+	int was_txop = npca_txop_active;
+	npca_txop_active = 0;
+	trigger_npca_icr_timeout.Cancel();
+	trigger_npca_backoff.Cancel();
+	if (!trigger_npca_timer.Active()) {
+		LOGS(node_params.save_node_logs, node_logger.file,
+			"%.15f;N%d;S%d;%s;%s NPCA: exchange ended after NPCA_TIMER expired; returning to BSS primary\n",
+			SimTime(), node_params.node_id, node_state, LOG_F00, LOG_LVL1);
+		NpcaReturnToPrimary();
+		return;
+	}
+	node_state = STATE_NAV;
+	if (node_params.node_type != NODE_TYPE_AP || !node_is_transmitter || buffer.QueueSize() == 0) {
+		LOGS(node_params.save_node_logs, node_logger.file,
+			"%.15f;N%d;S%d;%s;%s NPCA: exchange ended; staying on ch%d until NPCA_TIMER expires (at %.12f)\n",
+			SimTime(), node_params.node_id, node_state, LOG_F00, LOG_LVL1,
+			npca_primary_channel, trigger_npca_timer.GetTime());
+		return;
+	}
+	// New NPCA backoff: back to the initial NPCA CW after a success, CW
+	// doubled after a failure (NOTE 2)
+	int _cw_base = (1 << npca_init_qsrc) * (GetAcCwMin(current_traffic_type, node_params.edca_param_set) + 1) - 1;
+	if (was_txop && !last_transmission_successful) {
+		int _cw_max = GetAcCwMax(current_traffic_type, node_params.edca_param_set);
+		npca_cw = 2 * (npca_cw + 1) - 1;
+		if (npca_cw > _cw_max) npca_cw = _cw_max;
+	} else {
+		npca_cw = _cw_base;
+	}
+	int _bo = (int)(((double)rand() / (double)RAND_MAX) * (double)npca_cw);
+	if (_bo < 1) _bo = 1;
+	time_to_trigger = SimTime() + DIFS + (double)_bo * SLOT_TIME;
+	trigger_npca_backoff.Set(FixTimeOffset(time_to_trigger, 13, 12));
+	LOGS(node_params.save_node_logs, node_logger.file,
+		"%.15f;N%d;S%d;%s;%s NPCA: exchange ended; staying on ch%d until NPCA_TIMER expires (at %.12f). New NPCA backoff of %d slots (CW = %d)\n",
+		SimTime(), node_params.node_id, node_state, LOG_F00, LOG_LVL1,
+		npca_primary_channel, trigger_npca_timer.GetTime(), _bo, npca_cw);
+}
+
+/**
+ * NpcaReturnToPrimary: switch back to the BSS primary channel: restore the backoff
+ * counter and CW stored at the switch, then wait in NAV if the OBSS NAV is still set, or
+ * resume the backoff after the switch back delay.
+ */
+void Node :: NpcaReturnToPrimary() {
+	trigger_npca_timer.Cancel();
 	trigger_npca_switch.Cancel();
 	trigger_npca_icr_timeout.Cancel();
 	trigger_npca_backoff.Cancel();
 	npca_on_npca_channel = 0;
-	node_params.current_primary_channel = npca_stored_primary_channel;
+	SetPrimaryChannel(npca_stored_primary_channel);
 	current_left_channel  = node_params.min_channel_allowed;
 	current_right_channel = node_params.max_channel_allowed;
 	for (int _c = 0; _c < NUM_CHANNELS_KOMONDOR; ++_c)
@@ -1998,7 +3152,15 @@ void Node :: NpcaSwitchBack(trigger_t &) {
 	channels_for_tx[node_params.current_primary_channel] = TRUE;
 	ca_state.remaining_backoff = (double)npca_stored_backoff_counter * SLOT_TIME;
 	ca_state.current_cw_max    = npca_stored_cw;
+	if (trigger_NAV_timeout.Active() || trigger_inter_bss_NAV_timeout.Active()) {
+		// The OBSS NAV (intra- or inter-BSS timer) is still set: wait in NAV; NavTimeout
+		// resumes the backoff
+		node_state = STATE_NAV;
+		return;
+	}
 	node_state = STATE_SENSING;
+	// Only a node with traffic contends (as in RestartNode): a STA just listens again
+	if (!node_is_transmitter) return;
 	time_to_trigger = SimTime() + (double)npca_switch_back_delay_us * MICRO_VALUE + DIFS;
 	trigger_start_backoff.Set(FixTimeOffset(time_to_trigger, 13, 12));
 }
@@ -2333,7 +3495,7 @@ int Node :: ComputeCoSRTxPowers(double &coordinator_pW, double &peer_pW) {
 }
 
 /**
- * MapcTimeSharingTxop: TRUE if the current MAPC TXOP follows the time-sharing rules
+ * MapcTimeSharingTxop: TRUE if the current MAPC TXOP follows the time-sharing sequence
  * (Co-TDMA DATA/ACK + MU-RTS/TXS slot), i.e., a Co-TDMA group or a Co-SR TXOP that
  * fell back to time sharing because simultaneous transmission was infeasible.
  */

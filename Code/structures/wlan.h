@@ -67,6 +67,7 @@ struct Wlan
 	int *list_sta_id;		///> List of STAs IDs belonging to the WLAN
 	int *sta_min_channel;	///> Per-STA min channel (indexed same as list_sta_id)
 	int *sta_max_channel;	///> Per-STA max channel (indexed same as list_sta_id)
+	int *sta_dso_enabled;	///> Per-STA DSO capability (dso_en column; indexed same as list_sta_id)
 
 	int spatial_reuse_enabled;	///> Indicates whether the SR operation is enabled or not
 
@@ -101,11 +102,22 @@ struct Wlan
 		list_sta_id    = new int[num_stas];
 		sta_min_channel = new int[num_stas];
 		sta_max_channel = new int[num_stas];
+		sta_dso_enabled = new int[num_stas];
 		for(int s = 0; s < num_stas; ++s){
 			list_sta_id[s]     = NODE_ID_NONE;
 			sta_min_channel[s] = -1;
 			sta_max_channel[s] = -1;
+			sta_dso_enabled[s] = 0;
 		}
+	}
+
+	/**
+	 * Return whether a specific STA is a DSO non-AP STA (0 if not found).
+	 */
+	int IsStaDsoEnabled(int sta_id) {
+		for (int s = 0; s < num_stas; ++s)
+			if (list_sta_id[s] == sta_id) return sta_dso_enabled[s];
+		return 0;
 	}
 
 	/**

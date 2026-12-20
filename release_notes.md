@@ -26,6 +26,8 @@ This release fixes several MAPC bugs found while validating the results of the M
 | RTS/CTS + channel bonding (#146) | The CTS bandwidth was derived from the CCA state at the *end* of the RTS, which also depended on the order of same-time events | DATA was sometimes sent on fewer channels than available (~13% of DATA airtime at 20 MHz in 2-BSS scenarios) | Dynamic-bandwidth rule: the primary is validated by NAV, and a secondary channel is included only if it was idle for PIFS *before* the RTS started (`SnapshotCcaAtRtsStart`, `timestamp_last_idle_period_start`) |
 | Seeding (`komondor_main.cc`) | `--seed` did not seed `std::rand()`, used by all backoff draws | Runs with different seeds were identical | Both the COST RNG and `std::rand()` are seeded from `--seed` |
 | Agent logs (`reward_function.h`) | `Average delay` logged the end-to-end delay; minimum/maximum delays were scaled by `1e-3` instead of `1e3` | Wrong delay metric and units in agent logs | `Average delay` logs the channel access delay (`sum_waiting_time / num_waiting_time_measurements`); units fixed |
+| Statistics (`node_statistics_methods.h`) | `bandwidth_used_txing` was not reset before being accumulated, and the statistics are computed twice | The reported average TX bandwidth was doubled (e.g. 281 MHz in a 160 MHz BSS) | Reset before the accumulation loop |
+| BSS color 0 (`spatial_reuse_methods.h`, `node.h`, `IsInterBssFrame`) | Color 0 enabled SR, but `CheckPacketOrigin` needed a color > 0 to call a frame intra-BSS, while `IsInterBssFrame` (NPCA/DSO) called 0/0 intra-BSS | A node with color 0 treated the frames of its own BSS as inter-BSS (OBSS-PD SR applied to them), and SR and NPCA disagreed | Color 0 (like -1 or an empty column) means no color everywhere: SR off, and BSS membership from the WLAN |
 | Build | `backoff_methods.h` included an unfinished, uncommitted ML channel-access module | Clean checkouts did not compile | References to the unfinished module removed |
 
 ### New Features and Improvements
@@ -50,8 +52,8 @@ This release fixes several MAPC bugs found while validating the results of the M
 3. [Preamble Puncturing (802.11ax)](#3-preamble-puncturing-80211ax)
 4. [Per-STA Bandwidth Adaptation](#4-per-sta-bandwidth-adaptation)
 5. [EDCA](#5-full-edca-ieee-80211e--80211ax)
-6. [Dynamic Subband Operation (DSO)](#6-dynamic-subband-operation--dso-ieee-80211bn-3726)
-7. [Non-Primary Channel Access (NPCA)](#7-non-primary-channel-access--npca-ieee-80211bn-3718)
+6. [Dynamic Subband Operation (DSO)](#6-dynamic-subband-operation-dso)
+7. [Non-Primary Channel Access (NPCA)](#7-non-primary-channel-access-npca)
 8. [Adaptive ACK Suppression](#8-adaptive-ack-suppression)
 9. [External ML Model Integration](#9-external-ml-model-integration)
 10. [Bug Fixes](#10-bug-fixes)
@@ -343,134 +345,135 @@ This scenario places four overlapping BSSs in the same area, each using a differ
 
 ## 6. Dynamic Subband Operation (DSO)
 
-**Validation status: confirmed** (build clean; functional test passed 2026-06-23).
+Implements DSO (IEEE 802.11bn). It lets an AP serve STAs that are narrower than the BSS on a DSO subband outside their primary subband, for one TXOP. The AP first tries a multi-user (OFDMA) DSO exchange that serves several STAs at once, each on its own RU. If that is not possible, it falls back to single-user DSO.
 
-### Overview
+### How it works
 
-DSO is a post-backoff mechanism: after winning a TXOP on the primary channel, an AP redirects its DATA frame to a secondary subband within the target STA's declared bandwidth. The primary channel stays idle during the DATA exchange, freeing it for competing BSSs.
+- **Subbands.** A DSO STA operates on its primary subband, which contains the BSS primary channel. Its DSO subband depends on its bandwidth: S20 (20 MHz STA), S80 (80 MHz STA in a 160/320 MHz BSS) or S160 (160 MHz STA in a 320 MHz BSS). 40 MHz STAs cannot use DSO.
+- **Multi-user scheduling.** After its backoff, the AP builds a DL OFDMA allocation:
+  - Candidates: DSO STAs (`dso_enabled = 1`), in round robin, that are not still switching back from a previous exchange.
+  - First, 80/160 MHz STAs take their whole DSO subband (S80/S160) if it is idle.
+  - Then the remaining STAs, narrowest first, take the widest idle aligned block of their primary subband, preferring the block that contains P20. A 20 MHz STA whose P20 is already taken uses S20 instead.
+  - Without full-buffer traffic, the AP schedules at most as many users as it has queued packets.
+  - The exchange needs at least 2 users, and at least one of them on its DSO subband. Otherwise, the AP uses single-user DSO.
+  - The PPDU spans the smallest aligned block that contains P20 and all the RUs. Busy channels are punctured (at most `PP_MAX_PUNCTURED`).
+- **Single-user scheduling.** The AP serves its STAs in round robin. A DSO STA is served on its DSO subband when that subband is idle and wider than what the STA's primary subband offers at that moment (e.g., part of the primary 80 MHz is busy). Otherwise, the STA is served on its primary subband. Since P20 is always idle at the end of the backoff, a 20 MHz STA never uses DSO in single-user mode.
+- **PPDUs.** Single-user DSO PPDUs span from P20 to the DSO subband. In both modes, busy channels in between are punctured (at most `PP_MAX_PUNCTURED`), so P20 stays occupied.
+- **MCS.** The AP spreads its power over the whole PPDU. Each user's MCS is therefore the one for the PPDU width, not for its RU or subband width.
+- **Exchange.**
 
-The exchange sequence is:
+  ```
+  DSO ICF (non-HT dup on the span, with padding) -> SIFS -> ICR (DSO subband) -> SIFS -> DATA (span) -> SIFS -> ACK (DSO subband)
+  ```
 
-```
-(Win TXOP on primary) → DSO_ICF → DSO_ICR → DATA → ACK
-```
-
-The ICR is modelled as a timer (no ICR frame is physically parsed). Total overhead before DATA: approximately 136 µs.
+  - The STA decodes the ICF on P20 and switches to the DSO subband within the ICF padding.
+  - Before answering, the STA runs carrier sense on the subband (energy detection at -62 dBm). If the subband is busy, it sends no ICR.
+  - The AP checks the SINR of the ICR. If no decodable ICR starts SIFS after the ICF, the attempt fails like a CTS timeout: retry accounting and CW doubling.
+  - The DATA carries the STA's data at the MCS for the PPDU width.
+  - **Multi-user:** the ICF lists one RU per user, and each user answers with its ICR on its RU. Users that send no ICR are dropped from the DATA. If no ICR arrives, the attempt fails like a CTS timeout. Each user's A-MPDU has at most the size of the PPDU; the longest one sets the DATA duration, and shorter ones are padded. The users send their BAs simultaneously on their RUs. Each user's packets are acked or failed (retried or lost) separately.
+  - **Multi-user, STAs on their primary subband:** a STA whose RU is inside its primary subband but does not contain P20 (e.g., a 20 MHz RU on channel 1) moves to the RU for the exchange and returns at its end.
+  - The ICF NAV covers the whole exchange.
+- **Switch back.** After the exchange, the STA returns to its primary subband after SIFS + slot + 20 us + its switching-back delay. The AP does not start a TXOP to that STA before then.
 
 ### Configuration
 
-DSO is opt-in per node via optional CSV column 37 (`dso_enabled`). The AP also needs `channel_bonding_model = 7` (`CB_DSO_MAX_LOG2`).
+- AP: `channel_bonding_model = 7` and `dso_enabled = 1` (column 37).
+- DSO STAs: `dso_enabled = 1`. Each STA's `min_channel_allowed`/`max_channel_allowed` is its operating bandwidth: an aligned block containing the BSS primary. Its `primary_channel` is the BSS primary. Only STAs with `dso_enabled = 1` take part in multi-user DSO.
+- Spatial reuse (OBSS-PD) is disabled on a DSO AP, even with a BSS color (`bss_color` > 0). A DSO exchange started in an SR TXOP would use the SR power limit with an MCS chosen for full power, and this combination is not modeled.
+- DSO is not used in a BSS that belongs to a MAPC group.
 
-| Column | Field | Value |
-|--------|-------|-------|
-| `channel_bonding_model` | CB model | `7` (enables DSO channel selection) |
-| 37 | `dso_enabled` | `1` to enable |
+Examples (10 s, seed 1):
 
-STAs do not need `dso_enabled = 1`. Each STA must declare its secondary subband via `min_channel_allowed` / `max_channel_allowed` (must **not** overlap the AP's primary channel). Set the STA's `primary_channel` to the left endpoint of its secondary subband.
-
-**Example — AP on 160 MHz (primary ch 0), three STAs each on a 40 MHz secondary:**
-
-| Node | `primary_channel` | `min_channel_allowed` | `max_channel_allowed` | `dso_enabled` |
-|------|-------------------|-----------------------|-----------------------|---------------|
-| AP_A | 0 | 0 | 7 | 1 |
-| STA_A1 | 2 | 2 | 3 | — |
-| STA_A2 | 4 | 4 | 5 | — |
-| STA_A3 | 6 | 6 | 7 | — |
-
-### Running the DSO Scenario
+- `input_nodes_dso_1_bss.csv`: AP_A on channels 0-7 (primary 0) with an 80 MHz, a 40 MHz and a 20 MHz STA. Each multi-user exchange serves all three: the 80 MHz STA on S80 (4-7), the 40 MHz STA on channel 1 and the 20 MHz STA on channel 0. Result: 209.1 Mbps (single-user DSO only: 142.2 Mbps), no ICR or ACK timeouts.
+- `input_nodes_dso_2_bss.csv`: three 80 MHz STAs on 0-3, and an OBSS (BSS C) on channels 2-3. Each exchange serves one STA on S80 (4-7) and another on 0-1 (0-3 when BSS C is idle), with channels 2-3 punctured. Results: 252.7 Mbps (BSS A), 189.6 Mbps (BSS C).
 
 ```bash
 cd Code/main
-./komondor_main \
-  --nodes ../input/examples/dso_npca_example/input_nodes_dso.csv \
-  --time 10.0 --seed 1 --logs-sys 1 --save-node 1
+./komondor_main --nodes ../input/examples/dso_npca_example/input_nodes_dso_1_bss.csv --time 10 --seed 1
 ```
 
-Expected result: AP_A round-robins across the three STAs, sending each DATA burst on the respective secondary subband (channels 2–3, 4–5, 6–7) while the primary channel (ch 0) remains idle during DATA.
-
-### Key Timing Constants
+### Constants (`list_of_macros.h`)
 
 | Constant | Default | Description |
 |----------|---------|-------------|
-| `DSO_ICF_DURATION_US` | 52 µs | Duration of the DSO ICF frame |
-| `DSO_SWITCH_TIME_US` | 8 µs | Radio retuning time |
-| `DSO_ICR_DURATION_US` | 28 µs | Modelled ICR response window |
+| `DSO_ICF_DURATION_US` | 52 us | DSO ICF without padding |
+| `DSO_SWITCH_TIME_US` | 8 us | ICF padding, during which the STA switches |
+| `DSO_ICR_DURATION_US` | 28 us | ICR |
+| `DSO_SWITCH_BACK_DELAY_US` | 8 us | STA switching-back delay |
+| `DSO_RX_PHY_START_DELAY_US` | 20 us | RX PHY start delay, part of the end-of-exchange timeout |
+| `DSO_UL_MU_CS_ED_DBM` | -62 dBm | Energy-detection threshold of the STA's carrier sense before the ICR |
+| `MAX_DSO_MU_USERS` | 8 | Maximum users per multi-user DSO exchange |
+
+### Caveats
+
+- **Allocation policy.** The multi-user scheduler is greedy and first-fit. It follows the round-robin order and the rules above, and does not consider queue sizes, MCSs or fairness. Idle channels in the PPDU span that no user gets are still transmitted, but carry no data. For example, in `input_nodes_dso_1_bss.csv`, the 20 MHz STA takes channel 0 and the 40 MHz STA gets only channel 1, so channels 2-3 carry no data.
+- **RU granularity.** RUs are whole 20 MHz channels: there are no 26- to 242-tone RUs. Each DSO subband holds at most one STA, and the whole subband must be idle. A narrower RU inside a partly busy DSO subband is not used. In that case, the STA can only be served on its primary subband, with a narrower RU there if needed.
+- **Packets have no destination.** The AP has a single FIFO, and a packet's destination is decided when the TXOP is planned. The queue is shared among the users in their order, which rotates with the round robin. A packet that fails for one user and is kept for a retry is therefore usually sent to another STA in the next exchange. The rest of the simulator also works this way.
+- **PPDU length.** The longest A-MPDU sets the DATA duration, and the shorter ones are padded. Narrow users therefore stretch the PPDU, and wide users waste airtime. For example, an 80 MHz user sends 64 MPDUs in about 2.3 ms of a 5.2 ms PPDU. The A-MPDU size is capped by `num_pkts_agg`.
+- **Power and MCS.** The AP's power is spread uniformly over the PPDU span, without per-RU power boosting. The MCS of every user is the one it supports at the span width (`mcs_per_node`).
+- **Protection failures.** If the ICF gets no ICR, the planned packets fail as after an RTS failure: they are retried, or lost with full-buffer traffic. These packets were never logged as `PKT TX`.
+- **Single-user mode.** Since P20 is always idle at the end of the backoff, 20 MHz STAs use DSO only in multi-user exchanges.
+- **Scope.** DSO is downlink only. It is disabled together with SR (see Configuration) and with MAPC.
+- **Logs.** The AP's per-packet trace (`PKT TX`) of a multi-user DATA names only the first user. The `DSO MU DATA` line lists the A-MPDU of each user.
+
+### Future work
+
+- Keep failed packets for the same STA: tag them with the user that failed, or use per-STA queues. Per-STA queues would change the results of all modes.
+- Allow narrower RUs, or several STAs, inside a DSO subband, and puncturing within the subband.
+- Use a better scheduler: give leftover channels to the users, and take queues, MCSs and proportional fairness into account.
+- Model RUs smaller than 20 MHz and per-RU power.
+- Balance the users' A-MPDU durations to reduce padding.
+- Model DSO together with spatial reuse and with MAPC.
+- Add uplink (TB PPDU) DSO.
 
 ---
 
 ## 7. Non-Primary Channel Access (NPCA)
 
-**Validation status: confirmed** (build clean; functional test passed 2025-05-02).
+Implements NPCA (IEEE 802.11bn). While an OBSS TXOP occupies the BSS primary channel, the AP and its STAs switch to the NPCA primary channel and use the channels there that the OBSS PPDU leaves free.
 
-### Overview
+### How it works
 
-NPCA triggers when an AP in STATE_SENSING (its backoff frozen) decodes an inter-BSS PPDU on its primary channel. Instead of waiting for the channel to clear, it temporarily switches to a secondary subband, runs a short EDCA-like backoff, transmits DATA, and returns to the BSS primary after an `NPCA_TIMER` (default 5 ms).
+- **Trigger.** An inter-BSS DATA PPDU on the BSS primary channel triggers the switch, and the trigger is evaluated at the start of that PPDU. RTS, CTS, ICF, ICR and ACK frames do not trigger it: in a TXOP started with an RTS/ICF, the trigger is the DATA that follows (the "third PPDU"). The DATA must not occupy the NPCA primary channel. The remaining time minus the switching and switch-back delays must exceed the minimum duration threshold.
+- **NAV.** An inter-BSS NAV, such as the one set by the RTS/CTS of that TXOP, does not prevent the switch; an intra-BSS NAV does. The remaining time is the longest of the DATA, its NAV, and the NAV set by the RTS/CTS of the same TXOP. A node only switches once the PPDU has been detected, so an RTS/ICF that is never followed by DATA does not move it.
+- **On the NPCA channel.** After the switching delay, the node stores its backoff counter and CW and starts NPCA_TIMER, which expires a switch-back delay before the end of the OBSS TXOP. The AP draws a new backoff with CW seeded from `npca_init_qsrc`, then runs the exchange below on the idle channels containing the NPCA primary, outside the OBSS PPDU:
 
-The flow is:
+  ```
+  NPCA ICF -> SIFS -> ICR -> SIFS -> DATA -> SIFS -> ACK
+  ```
 
-```
-Detect inter-BSS PPDU → freeze primary backoff → switch to secondary subband
-→ draw NPCA backoff → ICF → ICR (from STA) → DATA/ACK → (NPCA_TIMER expires) → return to primary
-```
-
-After the NPCA ICF the STA transmits a real ICR frame on the secondary channel (state `STATE_TX_NPCA_ICR`). The AP cancels its safety timeout upon ICR reception and proceeds to DATA. A fallback timer fires if the ICR is lost (e.g., due to a collision on the secondary channel). The STA restores its primary channel automatically after the exchange.
-
-### Requirements
-
-- BSS bandwidth must be ≥ 80 MHz. Nodes with narrower ranges have `npca_enabled` forced to 0.
-- The NPCA primary channel (the secondary subband centre) defaults to `(min_ch + max_ch + 1) / 2` if not specified.
+  - The STA answers the ICF with a real ICR, and the AP checks the ICR's SINR. If no ICR arrives, the AP draws a new NPCA backoff.
+  - The DATA is sized so that the exchange, ACK included, ends before NPCA_TIMER expires. When the exchange ends, the node stays on the NPCA channel: the AP draws a new NPCA backoff (initial CW after a success, doubled after a failure) and starts another TXOP if one still fits; a STA waits for another ICF.
+- **Switch back.** When NPCA_TIMER expires, or the OBSS NAV ends, the node returns to the BSS primary, restores its backoff counter and CW, and resumes contention (in NAV until the OBSS NAV ends). An exchange in progress is completed first.
 
 ### Configuration
 
-NPCA uses optional CSV columns 38–43.
+The BSS must be at least 80 MHz wide; otherwise NPCA is disabled. Columns 38-43 are optional:
 
 | Column | Field | Default | Description |
 |--------|-------|---------|-------------|
-| 38 | `npca_enabled` | `0` | `1` to enable NPCA |
-| 39 | `npca_primary_channel` | auto | Centre channel of the NPCA subband (−1 = auto) |
-| 40 | `npca_min_dur_threshold` | 100 µs | Minimum remaining PPDU duration to trigger a switch |
-| 41 | `npca_switching_delay` | 16 µs | Radio switching latency |
-| 42 | `npca_switch_back_delay` | 16 µs | Latency when returning to primary |
-| 43 | `npca_init_qsrc` | — | Initial QSRC (backoff stage) for NPCA backoff |
+| 38 | `npca_enabled` | 0 | `1` to enable (AP and STAs). Disables spatial reuse in the BSS; `bss_color` is then only used to classify inter-BSS PPDUs |
+| 39 | `npca_primary_channel` | auto | NPCA primary channel (-1 = `(min_ch + max_ch + 1) / 2`) |
+| 40 | `npca_min_dur_threshold` | 100 us | Minimum duration threshold |
+| 41 | `npca_switching_delay` | 16 us | Switching delay |
+| 42 | `npca_switch_back_delay` | 16 us | Switch-back delay |
+| 43 | `npca_init_qsrc` | 0 | Initial QSRC for the NPCA backoff |
 
-**CSV column alignment (columns 32–43):**
-
-```
-bf_enabled ; bf_N ; bf_d ; bf_az_deg ; traffic_type ; dso_enabled ; npca_enabled ; npca_primary_channel ; ...
-```
-
-> **Warning:** If beamforming is not used, the three BF parameter columns must still be present (even if left as zero or empty). A missing semicolon shifts all subsequent column indices by one and silently disables NPCA.
-
-**Minimal NPCA node CSV entry** (BF disabled, AC_BE, DSO off, NPCA on, auto secondary channel):
-
-```
-...<cols 0-31>...;0;;;;0;0;1;-1
-```
-
-### Running the NPCA Scenario
+The three beamforming columns (32-34) must be present, even if empty; otherwise the NPCA columns shift.
 
 ```bash
 cd Code/main
-./komondor_main \
-  --nodes ../input/examples/dso_npca_example/input_nodes_npca.csv \
-  --time 1.0 --seed 1 --logs-sys 1 --save-node 1
+./komondor_main --nodes ../input/examples/dso_npca_example/input_nodes_npca.csv --time 10 --seed 1
 ```
 
-Scenario: 2 BSSs × 2 nodes, 80 MHz, BSS colors 1+2, `npca_pch = 2`.
+This example has two overlapping 80 MHz BSSs, each with the NPCA primary on channel 2. Results (10 s, seed 1): 96.8 / 94.4 Mbps, 1705 NPCA exchanges, no ICR or ACK timeouts. `input_nodes_dso_npca.csv` combines DSO (BSS A), NPCA (BSS B) and a 40 MHz OBSS (BSS C).
 
-**Results (10 s, seed 1 — real ICR frame exchange):**
-- WLAN A throughput: 12.4 Mbps | WLAN B throughput: 13.4 Mbps
-- Real ICR receptions at AP: 545 | Safety-timeout fires: 0
-- Combined DSO+NPCA: WLAN A (DSO) = 226.9 Mbps, WLAN B (NPCA) = 185.9 Mbps
-
-### Key Timing Constants
+### Constants (`list_of_macros.h`)
 
 | Constant | Default | Description |
 |----------|---------|-------------|
-| `NPCA_TIMER_DEFAULT_US` | 5000 µs | Maximum time on the NPCA subband per episode |
-| `NPCA_ICF_DURATION_US` | 52 µs | Duration of the NPCA ICF frame |
-| `NPCA_ICR_DURATION_US` | 28 µs | Duration of the STA ICR response frame |
-| `NPCA_SWITCH_TIME_US` | 8 µs | Radio retuning time |
+| `NPCA_ICF_DURATION_US` | 52 us | NPCA ICF |
+| `NPCA_ICR_DURATION_US` | 28 us | ICR |
 
 ---
 

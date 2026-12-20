@@ -129,8 +129,8 @@ void Node :: PrintNodeInfo(int info_detail_level){
 	printf("%s node_params.tx_power_default = %f pW (%f dBm)\n", LOG_LVL4, node_params.tx_power_default, ConvertPower(PW_TO_DBM, node_params.tx_power_default));
 	printf("%s node_params.sensitivity_default = %f pW (%f dBm)\n", LOG_LVL4, node_params.sensitivity_default, ConvertPower(PW_TO_DBM, node_params.sensitivity_default));
 	printf("%s node_params.rts_cts_enabled = %d\n", LOG_LVL4, node_params.rts_cts_enabled);
-	printf("%s spatial_reuse_enabled = %d\n", LOG_LVL4, (node_params.bss_color>=0));
-	if(node_params.bss_color>=0) {
+	printf("%s spatial_reuse_enabled = %d\n", LOG_LVL4, (node_params.bss_color>0));
+	if(node_params.bss_color>0) {
 		printf("%s node_params.bss_color = %d\n", LOG_LVL5, node_params.bss_color);
 		printf("%s node_params.srg = %d\n", LOG_LVL5, node_params.srg);
 		printf("%s node_params.non_srg_obss_pd = %f dBm\n", LOG_LVL5, ConvertPower(PW_TO_DBM,node_params.non_srg_obss_pd));
@@ -177,8 +177,8 @@ void Node :: WriteNodeInfo(Logger node_logger, int info_detail_level, std::strin
 	fprintf(node_logger.file, "%s - node_params.max_channel_allowed = %d\n", header_str.c_str(), node_params.max_channel_allowed);
 	fprintf(node_logger.file, "%s - node_params.current_dcb_policy = %d\n", header_str.c_str(), node_params.current_dcb_policy);
 	fprintf(node_logger.file, "%s - node_params.rts_cts_enabled = %d\n", header_str.c_str(), node_params.rts_cts_enabled);
-	fprintf(node_logger.file, "%s - spatial_reuse_enabled = %d\n", header_str.c_str(), (node_params.bss_color>=0));
-	if(node_params.bss_color>=0) {
+	fprintf(node_logger.file, "%s - spatial_reuse_enabled = %d\n", header_str.c_str(), (node_params.bss_color>0));
+	if(node_params.bss_color>0) {
 		fprintf(node_logger.file, "%s node_params.bss_color = %d\n", header_str.c_str(), node_params.bss_color);
 		fprintf(node_logger.file, "%s node_params.srg = %d\n", header_str.c_str(), node_params.srg);
 		fprintf(node_logger.file, "%s node_params.non_srg_obss_pd = %f dBm\n", header_str.c_str(), ConvertPower(PW_TO_DBM,node_params.non_srg_obss_pd));
@@ -278,6 +278,7 @@ void Node :: PrintOrWriteNodeStatistics(int write_or_print){
 		node_stats.generation_drop_ratio = node_stats.num_packets_dropped * 100/ node_stats.num_packets_generated;
 	}
 	node_stats.throughput = ((double) node_stats.data_frames_acked * node_params.frame_length) / SimTime();
+	node_stats.bandwidth_used_txing = 0;	// recomputed on every call (the statistics are computed for the log and for the console)
 	for(int c = 0; c < NUM_CHANNELS_KOMONDOR; ++c){
 		node_stats.bandwidth_used_txing += (node_stats.total_time_channel_busy_per_channel[c]/SimTime()) * 20;
 	}

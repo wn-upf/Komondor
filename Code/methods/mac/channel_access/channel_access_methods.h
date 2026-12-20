@@ -208,12 +208,12 @@ static void PP_CheckAndSelectChannels(
 
 
 /**
- * DSO_CheckAndSelectChannels — DSO policy implementation.
+ * DSO_CheckAndSelectChannels - DSO policy implementation.
  *
  * Performs standard primary-channel CCA (same as CSMA/CA) so backoff proceeds
- * normally.  The actual DSO secondary-subband selection is done by EndBackoff()
- * after the backoff timer expires (via GetTxChannelsByDSO).  This function
- * exists to give DSO nodes a distinct check_channel_function pointer and for
+ * normally.  The DSO subband selection is done by EndBackoff() after the
+ * backoff timer expires (Node::GetDsoSubband).  This function
+ * gives DSO nodes a distinct check_channel_function pointer and ensures
  * CCA logging consistency.
  */
 static void DSO_CheckAndSelectChannels(

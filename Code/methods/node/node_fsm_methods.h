@@ -223,15 +223,24 @@ void Node :: HandleStartTX_StateSensing(const Notification &notification) {
 
 		} else if (notification.packet_type == PACKET_TYPE_DSO_ICF) {
 			if (node_is_transmitter) PauseBackoff();
-			// DSO ICF to this STA: DATA will follow on secondary subband. Stay in SENSING.
+			// DSO ICF to this STA (received on its primary, P20): stay in SENSING; at its end
+			// the STA switches to the DSO subband and answers with the ICR if it was decodable
+			current_sinr = UpdateSINR(power_rx_interest, max_pw_interference);
+			loss_reason = IsPacketLost(node_params.current_primary_channel, notification, notification,
+					current_sinr, node_params.capture_effect, current_pd,
+					power_rx_interest, node_params.constant_per, node_params.node_id, node_params.capture_effect_model);
+			dso_icf_decodable = (loss_reason == PACKET_NOT_LOST);
+			dso_icf_packet_id = notification.packet_id;
+			LOGS(node_params.save_node_logs, node_logger.file,
+				"%.15f;N%d;S%d;%s;%s DSO ICF #%d from N%d %s (SINR = %.2f dB, reason %d)\n",
+				SimTime(), node_params.node_id, node_state, LOG_D16, LOG_LVL4, notification.packet_id,
+				notification.source_id, dso_icf_decodable ? "can be decoded" : "CANNOT be decoded",
+				ConvertPower(LINEAR_TO_DB, current_sinr), loss_reason);
 		} else if (notification.packet_type == PACKET_TYPE_NPCA_ICF) {
 			if (node_is_transmitter) PauseBackoff();
-			// STA: update primary channel so DATA on NPCA subband can be received
-			if (!node_is_transmitter && npca_enabled && npca_primary_channel >= 0) {
-				npca_stored_primary_channel = node_params.current_primary_channel;
-				node_params.current_primary_channel = npca_primary_channel;
-				npca_sta_on_npca_channel = 1;
-			}
+			// STA: the primary is moved to the NPCA channel only by the NPCA switch
+			// (NpcaSwitchComplete). A STA still on the BSS primary must not change it
+			// here: it would stay on the NPCA primary with no exchange to restore it.
 		} else {	//	Notification does NOT CONTAIN an RTS or DATA
 			LOGS(node_params.save_node_logs,node_logger.file,
 					"%.15f;N%d;S%d;%s;%s Unexpected packet type (%d) received!\n",
@@ -328,27 +337,8 @@ void Node :: HandleStartTX_StateSensing(const Notification &notification) {
 				// Save NAV notification for comparing timestamps in case of need
 				nav_notification = notification;
 
-				// NPCA trigger (SS37.18.3 cond 1): inter-BSS PPDU on BSS primary channel
-				if (npca_enabled && !npca_on_npca_channel
-						&& notification.left_channel <= node_params.current_primary_channel
-						&& notification.right_channel >= node_params.current_primary_channel) {
-					// Determine inter-BSS: prefer BSS color; fall back to WLAN membership
-					bool _inter_bss;
-					if (node_params.bss_color >= 0 && notification.tx_info.bss_color >= 0) {
-						_inter_bss = (notification.tx_info.bss_color != node_params.bss_color);
-					} else {
-						_inter_bss = (notification.source_id != wlan.ap_id);
-						for (int _si = 0; _si < wlan.num_stas && _inter_bss; ++_si)
-							if (wlan.list_sta_id[_si] == notification.source_id) _inter_bss = false;
-					}
-					if (_inter_bss) {
-						double _nav_us = notification.tx_info.nav_time / MICRO_VALUE;
-						double _rem_us = notification.tx_duration / MICRO_VALUE;
-						if (_nav_us > _rem_us) _rem_us = _nav_us;
-						if (_rem_us > (double)npca_min_dur_threshold_us)
-							CheckAndArmNpcaSwitch();
-					}
-				}
+				// NPCA trigger: inter-BSS DATA PPDU on the BSS primary channel
+				CheckNpcaTrigger(notification);
 
 				int pause (HandleBackoff(PAUSE_TIMER, &channel_power,
 					node_params.current_primary_channel, current_pd, buffer.QueueSize()));
@@ -645,12 +635,8 @@ void Node :: HandleStartTX_StateNav(const Notification &notification) {
 				&& notification.destination_id == node_params.node_id
 				&& npca_enabled && npca_primary_channel >= 0
 				&& node_params.node_type != NODE_TYPE_AP) {
-			// STA: update primary channel so DATA on NPCA subband can be received
-			if (node_params.current_primary_channel != npca_primary_channel) {
-				npca_stored_primary_channel = node_params.current_primary_channel;
-				node_params.current_primary_channel = npca_primary_channel;
-				npca_sta_on_npca_channel = 1;
-			}
+			// STA: the primary is already on the NPCA channel if the STA switched
+			// (NpcaSwitchComplete); it is not changed here (see HandleStartTX_StateSensing).
 			// ICR will be scheduled when ICF finishes (InportSomeNodeFinishTX)
 
 		} else if(nav_collision || inter_bss_nav_collision) {	// RTS or other during simultaneous collision
@@ -957,6 +943,10 @@ void Node :: HandleStartTX_StateNav(const Notification &notification) {
 							notification.source_id, notification.packet_type,
 							current_nav_time, time_to_trigger);
 					}
+
+					// NPCA trigger: e.g., the DATA of an OBSS TXOP whose RTS/ICF (or
+					// CTS/ICR) set an inter-BSS NAV; an intra-BSS NAV forbids the switch
+					CheckNpcaTrigger(notification);
 
 					// Spatial Reuse: detect / cancel SR TXOP while in NAV
 					DetectSRTXOPInNavState(notification, loss_reason);
@@ -1269,7 +1259,9 @@ void Node :: HandleStartTX_StateRxData(const Notification &notification) {
 							SimTime(), node_params.node_id, node_state, LOG_D19, LOG_LVL3,
 							incoming_notification.source_id, loss_reason, LossReasonName(loss_reason), ConvertPower(LINEAR_TO_DB, current_sinr));
 					}
-					RestartNode(FALSE);
+					// MAPC control frame (ICR, MU-RTS/TXS, its CTS, TF): back to waiting, the
+					// frame's timeout applies; anything else: restart
+					if (!HandleMapcReceptionLost()) RestartNode(FALSE);
 					break;
 				}
 
@@ -1289,7 +1281,7 @@ void Node :: HandleStartTX_StateRxData(const Notification &notification) {
 							node_params.node_id, nav_notification.source_id, notification.source_id, loss_reason, BER, current_sinr);
 						SendLogicalNack(logical_nack);
 						}
-						RestartNode(FALSE);
+						if (!HandleMapcReceptionLost()) RestartNode(FALSE);
 					}
 					break;
 				}
@@ -1616,12 +1608,15 @@ void Node :: HandleStartTX_StateWaitData(const Notification &notification) {
 
 }
 
-void Node :: InportSomeNodeStartTX(Notification &notification){
+void Node :: InportSomeNodeStartTX(Notification &notification_in){
+
+	// Local copy: a multi-user DSO frame is turned into this STA's own frame (LocalizeDsoMu)
+	Notification notification = notification_in;
 
 	LOGS(node_params.save_node_logs, node_logger.file,
-			"%.15f;N%d;S%d;%s;%s InportSomeNodeStartTX(): N%d to N%d sends packet type %d in range %d-%d using a transmit power of %.2f dBm\n",
+			"%.15f;N%d;S%d;%s;%s InportSomeNodeStartTX(): N%d to N%d sends packet type %d (%s) in range %d-%d using a transmit power of %.2f dBm\n",
 			SimTime(), node_params.node_id, node_state, LOG_D00, LOG_LVL1,
-			notification.source_id, notification.destination_id, notification.packet_type,
+			notification.source_id, notification.destination_id, notification.packet_type, PacketTypeName(notification.packet_type),
 			notification.left_channel, notification.right_channel,
 			ConvertPower(PW_TO_DBM, notification.tx_info.tx_power));
 
@@ -1787,12 +1782,17 @@ void Node :: InportSomeNodeStartTX(Notification &notification){
 			&channel_power);
 
 		// Call UpdatePowerSensedPerNode() ONLY for adding power (some node started)
+		ongoing_tx_notification[notification.source_id] = notification;
 		UpdatePowerSensedPerNode(node_params.current_primary_channel, power_received_per_node, notification,
 			node_params.central_frequency, node_params.path_loss_model, received_power_array[notification.source_id], TX_INITIATED,
 			node_params.x, node_params.y, node_params.z);
 
 		UpdateTimestampChannelFreeAgain(timestamp_channel_becomes_free, timestamp_last_idle_period_start, &channel_power,
 			current_pd, SimTime());
+
+		// Multi-user DSO frame of its AP: from here on, this STA's part of it (power and CCA
+		// above use the whole PPDU)
+		LocalizeDsoMu(notification);
 
 		// Spatial Reuse: identify frame origin and potential OBSS/PD threshold
 		UpdateSRStateForIncomingFrame(notification);
@@ -1822,6 +1822,10 @@ void Node :: InportSomeNodeStartTX(Notification &notification){
 			case STATE_WAIT_ACK:
 			case STATE_WAIT_ACK_DSO:
 			case STATE_WAIT_ACK_NPCA:{
+				if (node_state == STATE_WAIT_ACK_DSO && dso_mu_active) {	// AP: simultaneous BAs
+					DsoMuRxStart(notification);
+					break;
+				}
 				HandleStartTX_StateWaitAck(notification);
 				break;
 			}
@@ -1868,9 +1872,24 @@ void Node :: InportSomeNodeStartTX(Notification &notification){
 			case STATE_TX_DSO_ICF:
 			case STATE_TX_NPCA_ICF:
 			case STATE_TX_NPCA_ICR:
-			case STATE_TX_CTS_MAPC:
+			case STATE_TX_CTS_MAPC:{
+				HandleStartTX_StateTxData(notification);
+				break;
+			}
 			case STATE_RX_DSO_ICR:
 			case STATE_RX_NPCA_ICR:{
+				if (node_state == STATE_RX_DSO_ICR && dso_mu_active) {	// AP: simultaneous ICRs
+					DsoMuRxStart(notification);
+					break;
+				}
+				// AP: start of the ICR of the STA of the exchange: is it decodable?
+				if ((notification.packet_type == PACKET_TYPE_DSO_ICR
+						|| notification.packet_type == PACKET_TYPE_NPCA_ICR)
+						&& notification.destination_id == node_params.node_id
+						&& notification.source_id == current_destination_id) {
+					CheckIcrDecodable(notification);
+					if (icr_rx_decodable && node_state == STATE_RX_DSO_ICR) trigger_CTS_timeout.Cancel();
+				}
 				HandleStartTX_StateTxData(notification);
 				break;
 			}
@@ -1939,7 +1958,7 @@ void Node :: HandleFinishTX_StateSensing(const Notification &notification){
 	// NPCA STA: DATA phase ended while still in SENSING (DATA was lost); restore primary channel
 	if (npca_sta_on_npca_channel && notification.packet_type == PACKET_TYPE_DATA
 			&& notification.source_id == wlan.ap_id) {
-		node_params.current_primary_channel = npca_stored_primary_channel;
+		SetPrimaryChannel(npca_stored_primary_channel);
 		npca_sta_on_npca_channel = 0;
 	}
 	// Co-BF/Co-SR STA: own AP's ACK TF finished while this node is still in SENSING (a
@@ -1974,12 +1993,34 @@ void Node :: HandleFinishTX_StateSensing(const Notification &notification){
 		return;
 	}
 
+	// DSO STA: end of a DSO ICF of its AP, decodable since its start
+	if (notification.packet_type == PACKET_TYPE_DSO_ICF
+			&& notification.destination_id == node_params.node_id
+			&& notification.source_id == wlan.ap_id
+			&& node_params.node_type != NODE_TYPE_AP) {
+		int _ok = dso_icf_decodable && dso_icf_packet_id == notification.packet_id && node_params.dso_enabled;
+		dso_icf_decodable = 0;
+		if (_ok) {
+			DsoStaStartExchange(notification);
+			if (node_state != STATE_SENSING) return;	// ICR scheduled
+		} else {
+			LOGS(node_params.save_node_logs, node_logger.file,
+				"%.15f;N%d;S%d;%s;%s DSO: ICF #%d from N%d not received: no ICR\n",
+				SimTime(), node_params.node_id, node_state, LOG_F02, LOG_LVL2,
+				notification.packet_id, notification.source_id);
+		}
+	}
+
 	// NPCA STA: ICF finished; schedule ICR after SIFS
 	if (notification.packet_type == PACKET_TYPE_NPCA_ICF
 			&& notification.destination_id == node_params.node_id
-			&& npca_enabled && npca_primary_channel >= 0
+			&& npca_enabled && npca_primary_channel >= 0 && npca_on_npca_channel
 			&& node_params.node_type != NODE_TYPE_AP) {
 		current_destination_id = notification.source_id;
+		npca_txop_active = 1;
+		// The whole exchange (ICR, DATA, ACK) uses the NPCA channels of the ICF
+		current_left_channel  = notification.left_channel;
+		current_right_channel = notification.right_channel;
 		node_state = STATE_TX_NPCA_ICR;
 		current_tx_duration = (double)NPCA_ICR_DURATION_US * MICRO_VALUE;
 		{
@@ -2109,8 +2150,8 @@ void Node :: HandleFinishTX_StateRxData(const Notification &notification){
 				// coordinated AP (see mapc_is_coordinator_tx comment in notification.h
 				// and the STATE_TX_DATA cases in node_packet_methods.h): the coordinated
 				// AP deliberately waits out the coordinator's whole SIFS+ACK-TF+SIFS+ACK
-				// sequence (plus one more SIFS) before sending its own ACK TF, per the
-				// 802.11bn draft's sequential (not simultaneous) Co-SR ACK phase. A STA
+				// sequence (plus one more SIFS) before sending its own ACK TF: the Co-SR
+				// ACK phase is sequential (not simultaneous). A STA
 				// on the coordinated AP's side must therefore wait proportionally longer,
 				// or its DATA_timeout fires before its own AP ever transmits.
 				node_state = STATE_WAIT_ACK_TF;
@@ -2172,13 +2213,16 @@ void Node :: HandleFinishTX_StateTxData(const Notification &notification){
  * Called when some node (this one included) finishes a packet TX (RTS, CTS, Data, or ACK)
  * @param "notification" [type Notification]: notification containing the information of the transmission that has finished
  */
-void Node :: InportSomeNodeFinishTX(Notification &notification){
+void Node :: InportSomeNodeFinishTX(Notification &notification_in){
 
-	LOGS(node_params.save_node_logs,node_logger.file, "%.15f;N%d;S%d;%s;%s InportSomeNodeFinishTX(): N%d to N%d (type %d)"
+	// Local copy: a multi-user DSO frame is turned into this STA's own frame (LocalizeDsoMu)
+	Notification notification = notification_in;
+
+	LOGS(node_params.save_node_logs,node_logger.file, "%.15f;N%d;S%d;%s;%s InportSomeNodeFinishTX(): N%d to N%d, packet type %d (%s),"
 			" at range %d-%d "
 			"- nodes transmitting: ",
 		SimTime(), node_params.node_id, node_state, LOG_E00, LOG_LVL1,
-		notification.source_id, notification.destination_id, notification.packet_type,
+		notification.source_id, notification.destination_id, notification.packet_type, PacketTypeName(notification.packet_type),
 		notification.left_channel, notification.right_channel);
 
 	// Identify node that has finished the transmission as non-transmitting node in the array
@@ -2283,6 +2327,7 @@ void Node :: InportSomeNodeFinishTX(Notification &notification){
 				&channel_power);
 
 		// Call UpdatePowerSensedPerNode() ONLY for adding power (some node started)
+		ongoing_tx_notification.erase(notification.source_id);
 		UpdatePowerSensedPerNode(node_params.current_primary_channel, power_received_per_node, notification,
 			node_params.central_frequency, node_params.path_loss_model, received_power_array[notification.source_id], TX_FINISHED,
 			node_params.x, node_params.y, node_params.z);
@@ -2290,6 +2335,7 @@ void Node :: InportSomeNodeFinishTX(Notification &notification){
 		UpdateTimestampChannelFreeAgain(timestamp_channel_becomes_free, timestamp_last_idle_period_start, &channel_power,
 			current_pd, SimTime());
 
+		LocalizeDsoMu(notification);
 
 		switch(node_state){
 
@@ -2335,7 +2381,7 @@ void Node :: InportSomeNodeFinishTX(Notification &notification){
 						LOGS(node_params.save_node_logs,node_logger.file,
 							"%.15f;N%d;S%d;%s;%s TRANSMISSION #%d SUCCESSFULLY FINISHED!\n",
 							SimTime(), node_params.node_id, node_state, LOG_D08, LOG_LVL2,
-							node_stats.data_packets_acked);
+							current_tx_attempt);
 						LOGS(node_params.save_node_logs,node_logger.file,
 							"%.15f;N%d;S%d;%s;%s -------------------------------------\n",
 							SimTime(), node_params.node_id, node_state, LOG_D08, LOG_LVL2);
@@ -2355,11 +2401,6 @@ void Node :: InportSomeNodeFinishTX(Notification &notification){
 						// Whole data packet ACKed
 						++node_stats.data_packets_acked;
 						++node_stats.data_packets_acked_per_sta[current_destination_id-node_params.node_id-1];
-						if (dso_dual_tx && dso_primary_dest_id >= 0) {
-							++node_stats.data_packets_acked;
-							++node_stats.data_packets_acked_per_sta[dso_primary_dest_id-node_params.node_id-1];
-							++performance_report.data_packets_acked;
-						}
 						++performance_report.data_packets_acked;
 
 						current_tx_duration = current_tx_duration + (notification.tx_duration + SIFS);	// Add ACK time to tx_duration
@@ -2369,11 +2410,6 @@ void Node :: InportSomeNodeFinishTX(Notification &notification){
 
 							++node_stats.data_frames_acked;
 							++node_stats.data_frames_acked_per_sta[current_destination_id-node_params.node_id-1];
-							if (dso_dual_tx && dso_primary_dest_id >= 0) {
-								++node_stats.data_frames_acked;
-								++node_stats.data_frames_acked_per_sta[dso_primary_dest_id-node_params.node_id-1];
-								++performance_report.data_frames_acked;
-							}
 							++performance_report.data_frames_acked;
 							++node_stats.num_delay_measurements;
 							// Use GetPacketAt(i) so each aggregated frame gets its own timestamp
@@ -2435,7 +2471,7 @@ void Node :: InportSomeNodeFinishTX(Notification &notification){
 						// (reset in EndBackoff; set to peer id when an ICF is received).
 						// Also applies to a Co-SR TXOP that fell back to time sharing.
 						if (MapcTimeSharingTxop() && coordinator_ap_id == NODE_ID_NONE) {
-							// Per 802.11bn TXOP sharing: ProceedAfterIcr already decided, using
+							// ProceedAfterIcr already decided, using
 							// GetAcPriorityRank() (edca_methods.h) and COTDMA_PROPORTIONAL_MAX_RANK_GAP
 							// (list_of_macros.h), whether/how much of this TXOP the peer gets --
 							// full 50/50 (same-or-better AC), a smaller rank-gap-decaying share
@@ -2546,11 +2582,20 @@ void Node :: InportSomeNodeFinishTX(Notification &notification){
 			case STATE_WAIT_CTS:
 			case STATE_WAIT_DATA:
 			case STATE_NAV:{
-				if (notification.packet_type == PACKET_TYPE_NPCA_ICF
+				if (node_state == STATE_WAIT_ACK_DSO && dso_mu_active) {	// AP: simultaneous BAs
+					DsoMuRxFinish(notification);
+					break;
+				}
+				if (node_state == STATE_NAV
+						&& notification.packet_type == PACKET_TYPE_NPCA_ICF
 						&& notification.destination_id == node_params.node_id
-						&& npca_enabled && npca_primary_channel >= 0
+						&& npca_enabled && npca_primary_channel >= 0 && npca_on_npca_channel
 						&& node_params.node_type != NODE_TYPE_AP) {
 					current_destination_id = notification.source_id;
+					npca_txop_active = 1;
+					// The whole exchange (ICR, DATA, ACK) uses the NPCA channels of the ICF
+					current_left_channel  = notification.left_channel;
+					current_right_channel = notification.right_channel;
 					node_state = STATE_TX_NPCA_ICR;
 					current_tx_duration = (double)NPCA_ICR_DURATION_US * MICRO_VALUE;
 					{
@@ -2873,7 +2918,6 @@ void Node :: InportSomeNodeFinishTX(Notification &notification){
 			case STATE_WAIT_MU_RTS:
 			case STATE_WAIT_TF:
 			case STATE_TX_DSO_ICF:
-			case STATE_RX_DSO_ICR:
 			case STATE_TX_NPCA_ICF:
 			case STATE_TX_NPCA_ICR:
 			case STATE_TX_CTS_MAPC:
@@ -2881,18 +2925,49 @@ void Node :: InportSomeNodeFinishTX(Notification &notification){
 				HandleFinishTX_StateTxData(notification);
 				break;
 			}
+			case STATE_RX_DSO_ICR:{
+				if (dso_mu_active) {	// AP: simultaneous ICRs
+					DsoMuRxFinish(notification);
+					break;
+				}
+				// AP: ICR of the STA received on the DSO subband: DATA SIFS after it, on the
+				// channels of the ICF (from P20 to the DSO subband, same puncturing)
+				if (notification.packet_type == PACKET_TYPE_DSO_ICR
+						&& notification.destination_id == node_params.node_id
+						&& notification.source_id == current_destination_id
+						&& icr_rx_decodable) {
+					LOGS(node_params.save_node_logs, node_logger.file,
+						"%.15f;N%d;S%d;%s;%s DSO: ICR received from N%d; proceeding to DATA\n",
+						SimTime(), node_params.node_id, node_state, LOG_F02, LOG_LVL2,
+						notification.source_id);
+					trigger_CTS_timeout.Cancel();
+					icr_rx_decodable = 0;
+					for (int _c = 0; _c < NUM_CHANNELS_KOMONDOR; ++_c)
+						channels_for_tx[_c] = dso_span_channels[_c];
+					pp_punctured_bitmap = dso_span_pp_bitmap;
+					node_state = STATE_TX_DATA_DSO;
+					mapc_sifs_start = TRUE;	// DATA starts SIFS after the ICR
+					PrepareNewTransmission();
+				} else {
+					HandleFinishTX_StateTxData(notification);
+				}
+				break;
+			}
 			case STATE_RX_NPCA_ICR:{
 				// AP: ICR from own STA received; cancel safety timeout and start DATA
 				if (notification.packet_type == PACKET_TYPE_NPCA_ICR
 						&& notification.destination_id == node_params.node_id
-						&& npca_on_npca_channel) {
+						&& npca_on_npca_channel && icr_rx_decodable) {
+					icr_rx_decodable = 0;
 					LOGS(node_params.save_node_logs, node_logger.file,
 						"%.15f;N%d;S%d;%s;%s NPCA: ICR received from N%d; proceeding to DATA\n",
 						SimTime(), node_params.node_id, node_state, LOG_F02, LOG_LVL2,
 						notification.source_id);
 					trigger_npca_icr_timeout.Cancel();
-					trigger_npca_timer.Cancel();
+					// NPCA_TIMER keeps running: if it expires during the exchange, NpcaSwitchBack
+					// defers the switch back to the end of the exchange (RestartNode)
 					node_state = STATE_TX_DATA_NPCA;
+					mapc_sifs_start = TRUE;	// DATA starts SIFS after the ICR
 					PrepareNewTransmission();
 				} else {
 					HandleFinishTX_StateTxData(notification);

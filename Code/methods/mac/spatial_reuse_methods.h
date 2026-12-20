@@ -72,12 +72,13 @@ int CheckPacketOrigin(Notification notification, int bss_color, int srg) {
 
 	int type_of_packet;
 	int bss_color_enabled (false);
-	if (notification.tx_info.bss_color >= 0 && bss_color >= 0) bss_color_enabled = true;
+	// BSS colors are 1..63; 0 (or -1, empty column) means no color
+	if (notification.tx_info.bss_color > 0 && bss_color > 0) bss_color_enabled = true;
 
 	if (!bss_color_enabled) {
 		type_of_packet = INTRA_BSS_FRAME;
 	} else {
-		if ( notification.tx_info.bss_color == bss_color && notification.tx_info.bss_color > 0 ) {
+		if ( notification.tx_info.bss_color == bss_color ) {
 			type_of_packet = INTRA_BSS_FRAME;
 		} else {
 			if ( notification.tx_info.srg == srg && notification.tx_info.srg > 0) {
